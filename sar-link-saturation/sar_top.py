@@ -404,8 +404,8 @@ class Screen:
     def draw(self):
         self.win.erase()
         height, cols = self.win.getmaxyx()
-        if height < 22 or cols < 76:
-            self.put(0, 0, f"Need at least 76x22, have {cols}x{height}. q quits.")
+        if height < 24 or cols < 76:
+            self.put(0, 0, f"Need at least 76x24, have {cols}x{height}. q quits.")
             self.win.refresh()
             return
         self.header(cols)
@@ -413,7 +413,7 @@ class Screen:
         self.m.set_columns(cols - 9)
         if self.ready:
             room = height - 1 - top
-            low = max(7, room * 2 // 5)
+            low = min(room - 11, max(7, room * 2 // 5))  # the graphs need 11 lines
             self.graph(top, 0, room - low, cols)
             right = max(36, cols * 36 // 100)
             self.item_window(top + room - low, 0, low, cols - right)
@@ -451,19 +451,23 @@ class Screen:
             "over": "yes" if self.m.over_only else "no"}
 
     def draw_bar(self, y, cols):
-        """The filters, always visible. Returns the number of lines used."""
-        x, line, values = 1, 0, self.filter_values()
-        for i, (name, key, label) in enumerate(FILTERS):
+        """The Filters window, always visible. Returns the number of lines used."""
+        x, line, values, cells = 2, 1, self.filter_values(), []
+        for name, key, label in FILTERS:
             value = values[name][:30]
             width = len(label) + len(value) + 5
-            if x + width > cols:
-                x, line = 1, line + 1
+            if x + width > cols - 1:
+                x, line = 2, line + 1
+            cells.append((line, x, key, label, value))
+            x += width + 1
+        self.box(y, 0, line + 2, cols, "Filters" if self.bar is None else
+                 "Filters: Enter change, x clear, Esc done", self.bar is not None)
+        for i, (line, x, key, label, value) in enumerate(cells):
             on = curses.A_REVERSE if self.bar == i else 0
             self.put(y + line, x, key, curses.color_pair(WARN) | curses.A_BOLD | on)
             self.put(y + line, x + 1, f" {label} ", curses.color_pair(DIM) | on)
             self.put(y + line, x + 3 + len(label), value, curses.A_BOLD | on)
-            x += width + 1
-        return line + 1
+        return cells[-1][0] + 2
 
     def footer(self, y, cols):
         c = self.collector

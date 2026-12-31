@@ -6,7 +6,7 @@ and when.
 1. Choose a parameter: CPU, memory, disk, network and so on.
 2. Choose a host, or all hosts. Only what you choose is fetched.
 3. Three windows open: graphs, items (interfaces, disks, cores...) and times over the
-   limit. The filter bar on top shows the parameter, host, range, time slot, item and
+   limit. The Filters window on top shows the parameter, host, range, time slot, item and
    limit, each with the key that changes it.
 
 ![Network on one host, simulated data](docs/sar-top.png)
@@ -86,8 +86,8 @@ To run it inside Vim: `:terminal ++curwin ./sar_top.py --config hosts.json`
 ## Filters
 
 Everything given on the command line is applied at launch, and steps that are already
-answered are skipped. In `sar_top.py` the same filters show in the bar on top. Press the
-key, or `f` to walk along the bar with `h` `l`, `Enter` to change and `x` to clear.
+answered are skipped. In `sar_top.py` the same filters show in the Filters window on top. Press
+the key, or `f` to walk through them with `h` `l`, `Enter` to change and `x` to clear.
 
 | Command line | Key | Meaning |
 |---|---|---|
