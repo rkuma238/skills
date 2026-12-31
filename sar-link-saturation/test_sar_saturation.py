@@ -121,7 +121,7 @@ class TimeFilterTests(unittest.TestCase):
                          (local("2026-03-01 09:30"), local("2026-03-01 11:00")))
 
     def test_dates_round_trip_through_text(self):
-        for text in ("2026-03-01", "2026-03-01..2026-03-03", "2026-03-01..",
+        for text in ("2026-03-01", "2026-03-01..2026-03-03", "2026-03-01..", "all",
                      "2026-03-01 09:30..2026-03-01 11:00"):
             args = argparse.Namespace(date=parse_dates(text), start=None, end=None, since=60)
             self.assertEqual(describe_dates(args), text)
@@ -166,7 +166,7 @@ class ModelTests(unittest.TestCase):
         self.m.load(self.report)
 
     def test_opens_on_worst_link_at_the_end(self):
-        self.assertEqual((self.m.host, self.m.item, self.m.column), ("a", "eth0", 99))
+        self.assertEqual((self.m.key, self.m.column), (("a", "eth0"), 99))
 
     def test_opens_on_the_newest_sample(self):
         self.m.load({**self.report, "end": 7000}, reset=True)
@@ -185,7 +185,7 @@ class ModelTests(unittest.TestCase):
         self.m.go(0)
         seen = []
         while self.m.jump_event(1, True):
-            seen.append((self.m.host, self.m.column))
+            seen.append((self.m.key[0], self.m.column))
         self.assertEqual(seen, [("a", 9), ("b", 9), ("a", 49)])
 
     def test_zoom_and_move_keep_cursor_visible(self):
@@ -200,13 +200,17 @@ class ModelTests(unittest.TestCase):
 
     def test_top_ranks_by_utilisation_at_cursor(self):
         self.m.go(2970)
-        self.assertEqual(self.m.top()[0]["host"], "a")
-        self.assertEqual(self.m.at_cursor(self.m.top()[0])[0], 95)
+        self.assertEqual(self.m.items()[0]["host"], "a")
+        self.assertEqual(self.m.at_cursor(self.m.items()[0])[0], 95)
 
-    def test_host_change_moves_to_an_existing_interface(self):
-        self.m.item = "eth1"
-        self.m.select(1)
-        self.assertEqual((self.m.host, self.m.item), ("b", "eth0"))
+    def test_same_item_is_kept_on_another_host(self):
+        self.m.load({**self.report, "links": [v for v in self.report["links"] if v["host"] == "b"],
+                     "events": []})
+        self.assertEqual(self.m.key, ("b", "eth0"))
+
+    def test_choosing_an_event_moves_the_cursor(self):
+        self.m.select_event(2)
+        self.assertEqual((self.m.key, self.m.column), (("a", "eth0"), 49))
 
     def test_matches(self):
         names = {"eth1", "eth10", "lo"}
@@ -217,9 +221,9 @@ class ModelTests(unittest.TestCase):
     def test_filters(self):
         self.m.item_filter = "eth1"
         self.m.fix_selection()
-        self.assertEqual((self.m.visible_hosts(), self.m.item), (["a"], "eth1"))
+        self.assertEqual(self.m.key, ("a", "eth1"))
         self.m.item_filter, self.m.over_only = "", True
-        self.assertEqual([(v["host"], v["item"]) for v in self.m.top()],
+        self.assertEqual([(v["host"], v["item"]) for v in self.m.items()],
                          [("a", "eth0"), ("b", "eth0")])
 
     def test_peak_in_boundaries_and_gaps(self):

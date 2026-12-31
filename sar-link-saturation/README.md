@@ -1,9 +1,15 @@
 # sar explorer
 
 Collects `sar` history from your hosts over HTTP and shows what ran out, on which host,
-and when. Pick a parameter, then drill into hosts, items and time.
+and when.
 
-![Disk I/O, simulated data](docs/sar-top.png)
+1. Choose a parameter: CPU, memory, disk, network and so on.
+2. Choose a host, or all hosts. Only what you choose is fetched.
+3. Three windows open: graphs, items (interfaces, disks, cores...) and times over the
+   limit. The filter bar on top shows the parameter, host, range, time slot, item and
+   limit, each with the key that changes it.
+
+![Network on one host, simulated data](docs/sar-top.png)
 
 | File | Runs on | Purpose |
 |---|---|---|
@@ -56,7 +62,7 @@ port (8099) on a private network.
 Copy `hosts.example.json` to `hosts.json`, then:
 
     export SAR_TOKEN=...
-    ./sar_top.py --config hosts.json             # start menu
+    ./sar_top.py --config hosts.json             # choose step by step
     ./sar_top.py --config hosts.json --metric disk --host db01 --item sda \
         --date 2026-12-28..2026-12-30 --slot 09:00-18:00 --threshold 70 --over
     ./sar_saturation.py --config hosts.json --metric cpu --since 7d --csv events.csv
@@ -79,41 +85,43 @@ To run it inside Vim: `:terminal ++curwin ./sar_top.py --config hosts.json`
 
 ## Filters
 
-Everything given on the command line is applied at launch. In `sar_top.py`, `f` shows
-the same filters filled in, ready to change or clear.
+Everything given on the command line is applied at launch, and steps that are already
+answered are skipped. In `sar_top.py` the same filters show in the bar on top. Press the
+key, or `f` to walk along the bar with `h` `l`, `Enter` to change and `x` to clear.
 
 | Command line | Key | Meaning |
 |---|---|---|
-| `--metric` | `m` | parameter; giving it skips the start menu |
-| `--host` (repeatable) | `/` | host; in the view, part of a name or a list: `db,web01` |
-| `--item` (repeatable) | `i` | interface, disk, core, mount... |
-| `--date` | `d` | `2026-12-30`, `today`, `yesterday`, `2026-12-28..2026-12-30`, `2026-12-28..`; ends may have a time: `"2026-12-30 09:15..2026-12-30 10:45"` |
+| `--metric` | `p` | parameter |
+| `--host` (repeatable) | `c` | host |
+| `--since 24h` | `w` | last hour, 6 hours, 24 hours (default), 7 days, or all recorded data |
+| `--date` | `d` | `2026-12-30`, `today`, `yesterday`, `2026-12-28..2026-12-30`, `2026-12-28..`, `all`; ends may have a time: `"2026-12-30 09:15..2026-12-30 10:45"` |
 | `--slot` | `t` | time of day on every day shown; `22:00-06:00` runs past midnight |
-| `--threshold` | `f` | the limit |
+| `--item` (repeatable) | `/` | interface, disk, core, mount...; in the view, part of a name or a list: `sda,nvme` |
+| `--threshold` | `T` | the limit |
 | `--over` | `o` | only items that went over the limit |
 
-`--since 24h` (the default) and `--from`/`--to` set the range too. Times are local to
-the machine running the tool. The HTML report has date, slot, host and item controls,
-within the range it was built for. How far back you can go depends on how long each host
-keeps its sar files.
+`--from`/`--to` set the range too. Times are local to the machine running the tool. The
+HTML report has date, slot, host and item controls, within the range it was built for.
+How far back you can go depends on how long each host keeps its sar files.
 
 ## Other keys
 
 | Key | Action |
 |---|---|
-| `Tab` | next pane: Hosts, Items, Top |
-| `j` `k` `gg` `G` | select |
+| `Tab` | switch between the items and the times over the limit |
+| `j` `k` `gg` `G` | move; choosing a time moves the graph there |
 | `v` `V` | next / previous pair of graphs |
 | `h` `l` `H` `L` `0` `$` | move along the timeline |
 | `n` `N` | next / previous time this item was over the limit |
-| `]` `[` | the same on any host |
+| `]` `[` | the same for any item shown |
 | `+` `-` | zoom |
-| `s` | sort Top |
+| `s` | sort items |
+| `Backspace` | back a step |
 | `!` | hosts or items that could not be measured |
 | `?` `q` | help, quit |
 
-Counts work: `5j`, `20l`. Host, cursor and zoom stay when you change parameter, so you
-can compare one moment across parameters.
+Counts work: `5j`, `20l`. Cursor and zoom stay when you change host or parameter, so you
+can compare one moment across them.
 
 ## Reading the numbers
 
@@ -123,7 +131,7 @@ can compare one moment across parameters.
   and still have room; check whether `AWAIT` and `QUEUE` rise too.
 - Many VMs report no link speed, and sar then prints 0%. Those interfaces are listed as
   problems rather than shown as idle. Set `speed_mbps` for them in `hosts.json`.
-- "Top" ranks items. sar data here is per host, not per process.
+- sar data here is per host, not per process.
 - Loopback, container and loop devices are skipped by default; see `--exclude`.
 - Compressed sar files (`.xz`, `.gz`) are reported but not read.
 

@@ -281,8 +281,10 @@ def parse_dates(text):
     """'2026-12-30', 'today', 'yesterday', 'A..B' or 'A..' -> (start, end) epoch seconds.
 
     A and B may carry a time ('2026-12-30 09:00'). An end date without one is inclusive.
-    'A..' runs up to now, and its end is None.
+    'A..' runs up to now, and its end is None. 'all' is everything on record.
     """
+    if text.strip() == "all":
+        return 0, None
     named = {"today": date.today(), "yesterday": date.today() - timedelta(days=1)}
 
     def bound(part, is_end):
@@ -310,6 +312,8 @@ def describe_dates(args):
     start, end = args.date or (args.start, args.end)
     if start is None and end is None:
         return ""
+    if start == 0:
+        return "all"
     if start is None:
         start = end - args.since
     days = [datetime.fromtimestamp(t) for t in (start, end) if t is not None]
@@ -398,7 +402,7 @@ def add_source_args(ap):
     ap.add_argument("--from", dest="start", type=when, help="ISO start time; overrides --since")
     ap.add_argument("--to", dest="end", type=when, help="ISO end time (default now)")
     ap.add_argument("--date", type=parse_dates, metavar="DATES",
-                    help="2026-12-30, today, yesterday, or 2026-12-28..2026-12-30")
+                    help="2026-12-30, today, yesterday, 2026-12-28..2026-12-30, or all")
     ap.add_argument("--slot", type=parse_slot, metavar="HH:MM-HH:MM",
                     help="only this local time of day, on every day in the range")
     ap.add_argument("--threshold", type=float,
@@ -406,6 +410,17 @@ def add_source_args(ap):
     ap.add_argument("--exclude", type=re.compile,
                     help="regex of items to skip (default depends on the metric)")
     ap.add_argument("--timeout", type=float, default=90, help="seconds per host")
+
+
+def host_names(args):
+    """Every host that the options give access to."""
+    names = set(_ALL) if args.demo else set()
+    if args.config:
+        try:
+            names |= {h["name"] for h in load_config(args.config)}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"bad config {args.config}: {exc!r}") from exc
+    return sorted(names)
 
 
 def collect(args, cache=None):
@@ -433,12 +448,6 @@ def collect(args, cache=None):
         raise ValueError("the start time must be before the end time")
     if threshold is not None and threshold <= 0:
         raise ValueError("--threshold must be above 0")
-    windows = None
-    if args.slot:
-        windows = slot_windows(args.slot, start, end)
-        if not windows:
-            raise ValueError("the time slot does not occur in this range")
-        start, end = windows[0][0], windows[-1][1]
 
     jobs = []  # (host, function returning its payload)
     if args.config:
@@ -451,7 +460,7 @@ def collect(args, cache=None):
     if not jobs and not args.demo:
         raise ValueError("give --config or --demo")
 
-    links = demo_links(metric, start, end) if args.demo else []
+    links = demo_links(metric, max(start, end - 14 * 86400), end) if args.demo else []
     known = {link["host"] for link in links} | {h["name"] for h, _ in jobs}
     if args.host:
         missing = set(args.host) - known
@@ -478,7 +487,13 @@ def collect(args, cache=None):
     wanted = (args.item or []) + (args.iface or [])
     if wanted:
         links = [link for link in links if link["item"] in wanted]
-    if windows:
+    if start == 0:  # "all": the range is whatever the hosts had
+        start = min((p[0] - p[1] for link in links for p in link["points"]), default=end - 86400)
+    if args.slot:
+        windows = slot_windows(args.slot, start, end)
+        if not windows:
+            raise ValueError("the time slot does not occur in this range")
+        start, end = windows[0][0], windows[-1][1]
         for link in links:
             link["points"] = in_windows(link["points"], windows)
             if not link["points"]:
