@@ -1,12 +1,12 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Link saturation</title>
+<title>sar report</title>
 <style>
 :root{color-scheme:light;--page:#f9f9f9;--surface:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;
---rx:#257de0;--tx:#f47230;--crit:#dc3c3d;--h0:#cce3fd;--h1:#84b9f3;--h2:#338ced;--h3:#1757ac}
+--s0:#257de0;--s1:#f47230;--s2:#00b894;--s3:#f2a600;--crit:#dc3c3d;--h0:#cce3fd;--h1:#84b9f3;--h2:#338ced;--h3:#1757ac}
 @media(prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;
---grid:#303030;--axis:#474747;--rx:#338ced;--tx:#e76624;--h0:#0e3d7e;--h1:#1b64be;--h2:#519ced;--h3:#b6d5f8}}
+--grid:#303030;--axis:#474747;--s0:#338ced;--s1:#e76624;--s2:#00a888;--s3:#d28e05;--h0:#0e3d7e;--h1:#1b64be;--h2:#519ced;--h3:#b6d5f8}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:1200px;margin:0 auto;padding:24px 16px}
@@ -37,37 +37,45 @@ padding:6px 10px;font-size:12px;display:none;box-shadow:0 2px 8px #0003}
 <label>To <input type="datetime-local" id="to"></label>
 <label>Daily slot <input type="time" id="s1" aria-label="Daily slot start"></label><label>to <input type="time" id="s2" aria-label="Daily slot end"></label>
 <button id="reset">Reset</button><label>Host <select id="host"></select></label>
-<label><input type="checkbox" id="only"> Only links that saturated</label></div>
+<label><span id="itemword"></span> <select id="item"></select></label>
+<label><input type="checkbox" id="only"> Only over the limit</label></div>
 <p class="sub" id="fnote" role="status"></p>
-<section><h2>When each link was busy</h2><p class="sub">Highest utilisation in each time slot. Select a row to see it below.</p>
+<section><h2><span id="heattitle"></span></h2><p class="sub">Highest value in each time slot. Select a row to see it below.</p>
 <div class="legend" id="heatkey"></div><div class="scroll" id="heat"></div></section>
-<section id="detailbox"><h2 id="dtitle"></h2><p class="sub">Utilisation, % of link speed, averaged over each sar interval</p>
-<div class="legend"><span><i class="line" style="background:var(--rx)"></i>Receive</span>
-<span><i class="line" style="background:var(--tx)"></i>Transmit</span>
-<span><i class="line" style="background:var(--crit)"></i>Saturation threshold</span></div><div id="detail"></div></section>
-<section><h2>Saturation events</h2><div class="scroll" id="events"></div></section>
-<section><h2>All links</h2><div class="scroll" id="links"></div></section>
+<section id="detailbox"><h2 id="dtitle"></h2><p class="sub">Averaged over each sar interval</p>
+<div class="filters" style="margin-bottom:8px"><label>Show <select id="group"></select></label></div><div class="legend" id="key"></div><div id="detail"></div></section>
+<section><h2>Times over the limit</h2><div class="scroll" id="events"></div></section>
+<section><h2 id="alltitle"></h2><div class="scroll" id="links"></div></section>
 </main><div id="tip"></div>
 <script id="data" type="application/json">__REPORT_DATA__</script>
 <script>
 "use strict";
 const R=JSON.parse(document.getElementById("data").textContent),$=id=>document.getElementById(id),T=R.threshold;
-const NS="http://www.w3.org/2000/svg",LEFT=170,RIGHT=12;
+const NS="http://www.w3.org/2000/svg",LEFT=170,RIGHT=12,SPEC=R.spec,FIELDS=SPEC.fields,UNIT=FIELDS[0][1],JUDGED=T!==null;
+// Fields that share a unit share one chart. A point is [ts, interval, value of each field].
+const GROUPS=[];FIELDS.forEach(([name,unit],i)=>{if(i<SPEC.start)return;const g=GROUPS.find(g=>g.unit===unit&&g.fields.length<4);g?g.fields.push(i):GROUPS.push({unit,fields:[i]})});
 function el(tag,attrs={},text,svg=true){const e=svg?document.createElementNS(NS,tag):document.createElement(tag);
   for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e}
 const h=(tag,text,attrs)=>el(tag,attrs,text,false);
-const fmt=t=>new Date(t*1000).toLocaleString([],{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});
-const pct=v=>v.toFixed(1)+"%";
+const when=t=>new Date(t*1000).toLocaleString([],{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});
+// Same text as fmt() in sar_saturation.py.
+function fmt(v,unit=UNIT){if(v===null||v===undefined)return"--";if(unit==="%"||unit==="ms")return v.toFixed(1)+unit;
+  const short=x=>x.toFixed(1).replace(".0","");
+  if(unit==="Mbit/s")return v>=1000?short(v/1000)+"Gb/s":short(v)+"Mb/s";
+  const kb=unit.startsWith("kB"),base=kb?1024:1000,names=kb?["K","M","G","T"]:["","k","M","G","T"];let n=0;
+  while(v>=base&&n<names.length-1){v/=base;n++}return short(v)+names[n]+(kb?unit.slice(2):unit)}
+const cap=s=>s[0].toUpperCase()+s.slice(1);
 const dur=s=>s<60?Math.round(s)+" s":s<3600?Math.round(s/60)+" min":(s/3600).toFixed(1)+" h";
 const speed=m=>m?(m>=1000?m/1000+" Gbit/s":m+" Mbit/s"):"unknown";
-const ALL=R.links,FULL=[R.start,R.end];ALL.forEach(l=>{l.name=l.host+" · "+l.iface;l.all=l.points});
+const ALL=R.links,FULL=[R.start,R.end];ALL.forEach(l=>{l.name=l.host+" · "+l.item;l.all=l.points});
 // Same rules as find_events() in sar_saturation.py.
 function findEvents(l){const out=[];let cur=null,last=null;
-  for(const [ts,iv,rx,tx,u,drops] of l.points){const joined=last!==null&&ts-iv-last<=iv*.5;last=ts;
+  if(!JUDGED)return out;
+  for(const [ts,iv,...v] of l.points){const u=v[0];const joined=last!==null&&ts-iv-last<=iv*.5;last=ts;
     if(u<T){cur=null;continue}
-    if(!cur||!joined){cur={host:l.host,iface:l.iface,start:ts-iv,seconds:0,peak:-1,area:0,drops:0};out.push(cur)}
-    cur.end=ts;cur.seconds+=iv;cur.area+=u*iv;cur.drops=Math.max(cur.drops,drops);
-    if(u>cur.peak){cur.peak=u;cur.direction=rx>=tx?"receive":"transmit"}}
+    if(!cur||!joined){cur={host:l.host,item:l.item,start:ts-iv,seconds:0,peak:-1,area:0,mainly:null,extra:null};out.push(cur)}
+    cur.end=ts;cur.seconds+=iv;cur.area+=u*iv;if(SPEC.extra!==null&&v[SPEC.extra]!==null)cur.extra=Math.max(cur.extra||0,v[SPEC.extra]);
+    if(u>cur.peak){cur.peak=u;if(SPEC.parts.length)cur.mainly=FIELDS[SPEC.parts.reduce((a,b)=>(v[b]||0)>(v[a]||0)?b:a)][0]}}
   out.forEach(e=>e.mean=e.seconds?e.area/e.seconds:e.peak);return out}
 const minutes=v=>v?+v.slice(0,2)*60+ +v.slice(3,5):null;
 function applyTime(){
@@ -79,12 +87,12 @@ function applyTime(){
   const inSlot=t=>{if(s1===null)return true;const d=new Date(t*1000),m=d.getHours()*60+d.getMinutes()+d.getSeconds()/60;return s1<s2?m>=s1&&m<s2:m>=s1||m<s2};
   const whole=R.start===FULL[0]&&R.end===FULL[1];
   ALL.forEach(l=>{l.points=l.all.filter(p=>{const t=p[0]-p[1]/2;return(whole||t>=R.start&&t<R.end)&&inSlot(t)});l.events=findEvents(l);
-  l.sat=l.events.reduce((a,e)=>a+e.seconds,0);l.peak=l.points.reduce((a,p)=>Math.max(a,p[4]),0);
-  const w=l.points.reduce((a,p)=>a+p[1],0);l.mean=w?l.points.reduce((a,p)=>a+p[4]*p[1],0)/w:0});
+  l.sat=l.events.reduce((a,e)=>a+e.seconds,0);l.peak=l.points.reduce((a,p)=>Math.max(a,p[2]),0);
+  const w=l.points.reduce((a,p)=>a+p[1],0);l.mean=w?l.points.reduce((a,p)=>a+p[2]*p[1],0)/w:0});
   R.links=ALL.filter(l=>l.points.length).sort((a,b)=>b.sat-a.sat||b.peak-a.peak);
   R.events=R.links.flatMap(l=>l.events).sort((a,b)=>a.start-b.start);
   const lost=ALL.length-R.links.length;
-  $("fnote").textContent=(s1!==null?`Showing ${$("s1").value} to ${$("s2").value} on each day. `:"")+(lost?`${lost} link${lost>1?"s have":" has"} no samples in this selection.`:"");
+  $("fnote").textContent=(s1!==null?`Showing ${$("s1").value} to ${$("s2").value} on each day. `:"")+(lost?`${lost} of ${ALL.length} ${SPEC.items} have no samples in this selection.`:"");
   headline();render()}
 let picked=null;
 
@@ -102,25 +110,25 @@ function timeAxis(svg,W,top,bottom){
     svg.append(el("line",{x1:x,x2:x,y1:top,y2:bottom,stroke:"var(--grid)"}));
     const d=new Date(t*1000),day=step>=86400||(d.getHours()===0&&d.getMinutes()===0);
     svg.append(el("text",{x,y:bottom+16,"text-anchor":"middle"},day?d.toLocaleDateString([],{month:"short",day:"numeric"}):d.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})))}}
-function visible(){return R.links.filter(l=>(!$("host").value||l.host===$("host").value)&&(!$("only").checked||l.sat))}
+function visible(){return R.links.filter(l=>(!$("host").value||l.host===$("host").value)&&(!$("item").value||l.item===$("item").value)&&(!$("only").checked||l.sat))}
 
 function heat(list){
   const box=$("heat"),W=Math.max(520,box.clientWidth),H=26,plot=W-LEFT-RIGHT,n=Math.max(1,Math.floor(plot/4)),w=plot/n,slot=(R.end-R.start)/n;
-  box.replaceChildren();if(!list.length){box.append(h("p","No links match."));return}
-  const svg=el("svg",{viewBox:`0 0 ${W} ${list.length*H+26}`,style:`min-width:${W}px`,role:"group","aria-label":"Utilisation by link over time"});
+  box.replaceChildren();if(!list.length){box.append(h("p","Nothing matches the filters."));return}
+  const svg=el("svg",{viewBox:`0 0 ${W} ${list.length*H+26}`,style:`min-width:${W}px`,role:"group","aria-label":SPEC.title+" over time"});
   timeAxis(svg,W,0,list.length*H);
   list.forEach((l,i)=>{const y=i*H,bins=Array(n).fill(null);
     for(const p of l.points){const a=Math.max(0,Math.floor((p[0]-p[1]-R.start)/slot)),b=Math.min(n-1,Math.ceil((p[0]-R.start)/slot)-1);
-      for(let k=a;k<=b;k++)if(bins[k]===null||p[4]>bins[k])bins[k]=p[4]}
-    const g=el("g",{class:"row"+(l===picked?" on":""),tabindex:0,role:"button","aria-label":`${l.name}, peak ${pct(l.peak)}, saturated ${dur(l.sat)}`});
+      for(let k=a;k<=b;k++)if(bins[k]===null||p[2]>bins[k])bins[k]=p[2]}
+    const g=el("g",{class:"row"+(l===picked?" on":""),tabindex:0,role:"button","aria-label":`${l.name}, peak ${fmt(l.peak)}, over the limit ${dur(l.sat)}`});
     g.append(el("text",{x:4,y:y+17,class:"name"},l.name.length>23?l.name.slice(0,22)+"…":l.name));
-    const level=v=>v===null?-1:v>=T?4:Math.min(3,Math.floor(v/T*4));
+    const level=v=>v===null?-1:JUDGED&&v>=T?4:Math.min(3,Math.floor(v/SCALE*4));
     for(let k=0;k<n;){const c=level(bins[k]);let j=k+1;while(j<n&&level(bins[j])===c)j++;
       if(c>=0)g.append(el("rect",{x:LEFT+k*w,y:y+3,width:(j-k)*w,height:H-6,fill:c===4?"var(--crit)":`var(--h${c})`}));k=j}
     const hit=el("rect",{x:1,y:y+1,width:W-2,height:H-2,rx:4,class:"frame"});g.append(hit);
     hit.addEventListener("pointermove",ev=>{const r=svg.getBoundingClientRect(),k=Math.floor(((ev.clientX-r.left)*W/r.width-LEFT)/w);
-      if(k<0||k>=n)return tip(ev,[l.name,"Peak "+pct(l.peak)+", saturated "+dur(l.sat)]);
-      tip(ev,[bins[k]===null?"No data":pct(bins[k]),l.name,fmt(R.start+k*slot)])});
+      if(k<0||k>=n)return tip(ev,[l.name,"Peak "+fmt(l.peak)+(JUDGED?", over the limit "+dur(l.sat):"")]);
+      tip(ev,[bins[k]===null?"No data":fmt(bins[k]),l.name,when(R.start+k*slot)])});
     hit.addEventListener("pointerleave",hide);
     const pick=()=>{picked=l;svg.querySelectorAll(".row").forEach(r=>r.classList.toggle("on",r===g));detail()};
     g.addEventListener("click",pick);g.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();pick()}});
@@ -128,25 +136,31 @@ function heat(list){
 
 function detail(){
   const box=$("detail"),l=picked;$("detailbox").hidden=!l;if(!l)return;box.replaceChildren();
-  $("dtitle").textContent=l.name+" ("+(l.speed?speed(l.speed):"speed as recorded by sar")+")";
-  const W=Math.max(360,box.clientWidth),top=8,bot=228,max=Math.max(100,Math.ceil(l.peak/25)*25,T),Y=v=>bot-v/max*(bot-top);
-  const svg=el("svg",{viewBox:`0 0 ${W} 254`,role:"img","aria-label":"Receive and transmit utilisation for "+l.name});
+  $("dtitle").textContent=l.name+(l.speed?" ("+speed(l.speed)+")":"");
+  const W=Math.max(360,box.clientWidth),top=8,bot=228,G=GROUPS[+$("group").value],limit=JUDGED&&G.unit===UNIT,high=l.points.reduce((a,p)=>G.fields.reduce((b,f)=>Math.max(b,p[2+f]||0),a),0),
+    [max,tick]=G.unit==="%"&&high<=100&&!(limit&&T>100)?[100,25]:nice(Math.max(high,limit?T:0),G.unit),Y=v=>bot-v/max*(bot-top);
+  const svg=el("svg",{viewBox:`0 0 ${W} 254`,role:"img","aria-label":G.fields.map(f=>FIELDS[f][0]).join(", ")+" for "+l.name});
   const cid="clip";const defs=el("defs"),cp=el("clipPath",{id:cid});cp.append(el("rect",{x:LEFT,y:0,width:W-LEFT-RIGHT,height:254}));defs.append(cp);svg.append(defs);
   timeAxis(svg,W,top,bot);
-  for(let v=0;v<=max;v+=25){svg.append(el("line",{x1:LEFT,x2:W-RIGHT,y1:Y(v),y2:Y(v),stroke:v?"var(--grid)":"var(--axis)"}));
-    svg.append(el("text",{x:LEFT-8,y:Y(v)+4,"text-anchor":"end"},v+"%"))}
-  const path=c=>{let d="",prev=null;for(const p of l.points){const gap=prev===null||p[0]-p[1]-prev>p[1]*.5;
+  for(let k=0;k*tick<=max*1.0001;k++){const v=k*tick;svg.append(el("line",{x1:LEFT,x2:W-RIGHT,y1:Y(v),y2:Y(v),stroke:v?"var(--grid)":"var(--axis)"}));
+    svg.append(el("text",{x:LEFT-8,y:Y(v)+4,"text-anchor":"end"},fmt(v,G.unit).replace(".0","")))}
+  const path=c=>{let d="",prev=null;for(const p of l.points){if(p[c]===null){prev=null;continue}const gap=prev===null||p[0]-p[1]-prev>p[1]*.5;
     d+=(gap?`M${X(p[0]-p[1],W)},${Y(p[c])}L`:"L")+`${X(p[0],W)},${Y(p[c])}`;prev=p[0]}return d};
-  for(const [c,v] of [[2,"--rx"],[3,"--tx"]])svg.append(el("path",{d:path(c),fill:"none",stroke:`var(${v})`,"stroke-width":2,"stroke-linejoin":"round","clip-path":`url(#${cid})`}));
-  svg.append(el("line",{x1:LEFT,x2:W-RIGHT,y1:Y(T),y2:Y(T),stroke:"var(--crit)","stroke-width":1.5}));
+  for(const [i,f] of G.fields.entries())svg.append(el("path",{d:path(2+f),fill:"none",stroke:`var(--s${i})`,"stroke-width":2,"stroke-linejoin":"round","clip-path":`url(#${cid})`}));
+  if(limit)svg.append(el("line",{x1:LEFT,x2:W-RIGHT,y1:Y(T),y2:Y(T),stroke:"var(--crit)","stroke-width":1.5}));
   const cross=el("line",{y1:top,y2:bot,stroke:"var(--ink2)",visibility:"hidden"});svg.append(cross);
   const hit=el("rect",{x:LEFT,y:top,width:W-LEFT-RIGHT,height:bot-top,fill:"transparent"});svg.append(hit);
   hit.addEventListener("pointermove",ev=>{const r=svg.getBoundingClientRect(),t=R.start+((ev.clientX-r.left)*W/r.width-LEFT)/(W-LEFT-RIGHT)*(R.end-R.start);
     let lo=0,hi=l.points.length-1;while(lo<hi){const m=(lo+hi)>>1;l.points[m][0]<t?lo=m+1:hi=m}
     if(lo&&t-l.points[lo-1][0]<l.points[lo][0]-t)lo--;const p=l.points[lo],x=Math.min(W-RIGHT,X(p[0],W));
     cross.setAttribute("x1",x);cross.setAttribute("x2",x);cross.setAttribute("visibility","visible");
-    tip(ev,[fmt(p[0]),pct(p[2])+" receive",pct(p[3])+" transmit",...(p[5]?[p[5]+" drops/s"]:[])])});
-  hit.addEventListener("pointerleave",()=>{hide();cross.setAttribute("visibility","hidden")});box.append(svg)}
+    tip(ev,[when(p[0]),...G.fields.map(f=>fmt(p[2+f],G.unit)+" "+FIELDS[f][0].toLowerCase())])});
+  hit.addEventListener("pointerleave",()=>{hide();cross.setAttribute("visibility","hidden")});box.append(svg);
+  $("key").replaceChildren();const key=(c,t)=>{const s=h("span");s.append(h("i",null,{class:"line",style:"background:"+c}),document.createTextNode(t));$("key").append(s)};
+  G.fields.forEach((f,i)=>key(`var(--s${i})`,cap(FIELDS[f][0].toLowerCase())));if(limit)key("var(--crit)","Limit, "+fmt(T))}
+// Axis top and step: at most five round steps.
+function nice(top,unit){const b=unit.startsWith("kB")?1024:1000;let scale=1;while(top/scale>=b&&unit!=="%"&&unit!=="ms")scale*=b;
+  const raw=(top||1)/scale/4,p=10**Math.floor(Math.log10(raw)),step=[1,2,2.5,5,10].find(s=>s*p>=raw*.999)*p*scale;return[Math.ceil((top||1)/step-1e-9)*step,step]}
 
 function table(box,heads,rows,empty){box.replaceChildren();if(!rows.length){box.append(h("p",empty,{class:"sub"}));return}
   const t=h("table"),hr=h("tr"),cls=i=>heads[i][1]?{class:"n"}:{};heads.forEach((x,i)=>hr.append(h("th",x[0],cls(i))));
@@ -155,24 +169,29 @@ function table(box,heads,rows,empty){box.replaceChildren();if(!rows.length){box.
 
 function render(){const list=visible();if(!list.includes(picked))picked=list[0];heat(list);detail();
   const names=new Set(list.map(l=>l.name));
-  table($("events"),[["Host"],["Interface"],["Start"],["End"],["Duration",1],["Direction"],["Peak",1],["Mean",1],["Peak drops/s",1]],
-    R.events.filter(e=>names.has(e.host+" · "+e.iface)).map(e=>[e.host,e.iface,fmt(e.start),fmt(e.end),dur(e.seconds),e.direction,pct(e.peak),pct(e.mean),e.drops.toFixed(1)]),
-    `Nothing reached ${T}% in the collected data.`);
-  table($("links"),[["Host"],["Interface"],["Speed",1],["Peak",1],["Mean",1],["Time saturated",1],["Longest sar interval",1]],
-    list.map(l=>[l.host,l.iface,speed(l.speed),pct(l.peak),pct(l.mean),dur(l.sat),dur(l.points.reduce((a,p)=>Math.max(a,p[1]),0))]),"No links.")}
+  const extra=SPEC.extra===null?null:FIELDS[SPEC.extra],low=x=>x.toLowerCase();
+  table($("events"),[["Host"],[cap(SPEC.item)],["Start"],["End"],["Duration",1],["Peak",1],["Mean",1],...(extra?[["Peak "+low(extra[0]),1]]:[]),...(SPEC.parts.length?[["Mainly"]]:[])],
+    R.events.filter(e=>names.has(e.host+" · "+e.item)).map(e=>[e.host,e.item,when(e.start),when(e.end),dur(e.seconds),fmt(e.peak),fmt(e.mean),...(extra?[fmt(e.extra,extra[1])]:[]),...(SPEC.parts.length?[low(e.mainly)]:[])]),
+    JUDGED?`Nothing reached ${fmt(T)} in this selection.`:"This parameter has no natural limit. Run the tool with --threshold to set one.");
+  table($("links"),[["Host"],[cap(SPEC.item)],["Peak "+low(FIELDS[0][0]),1],["Mean",1],...(JUDGED?[["Time over limit",1]]:[]),["Longest sar interval",1]],
+    list.map(l=>[l.host,l.item,fmt(l.peak),fmt(l.mean),...(JUDGED?[dur(l.sat)]:[]),dur(l.points.reduce((a,p)=>Math.max(a,p[1]),0))]),"Nothing to show.")}
 
 function headline(){const hot=new Set(R.events.map(e=>e.host)),hotLinks=R.links.filter(l=>l.sat).length;
-$("title").textContent=(R.simulated?"[Simulated data] ":"")+(R.events.length?`${hotLinks} link${hotLinks>1?"s":""} on ${hot.size} host${hot.size>1?"s":""} reached ${T}% of capacity`:R.links.length?`No link reached ${T}% of capacity`:"No data in this selection");
-$("range").textContent=`${fmt(R.start)} to ${fmt(R.end)}, times in ${Intl.DateTimeFormat().resolvedOptions().timeZone}. ${R.links.length} links measured.${R.slot?` Collected for ${R.slot} daily only.`:""}`}
+$("title").textContent=(R.simulated?"[Simulated data] ":"")+SPEC.title+": "+(!R.links.length?"no data in this selection":!JUDGED?`${R.links.length} ${SPEC.items} measured`:R.events.length?`${hotLinks} of ${R.links.length} ${SPEC.items} reached ${fmt(T)}, on ${hot.size} host${hot.size>1?"s":""}`:`nothing reached ${fmt(T)}`);
+$("range").textContent=`${when(R.start)} to ${when(R.end)}, times in ${Intl.DateTimeFormat().resolvedOptions().timeZone}.${R.slot?` Collected for ${R.slot} daily only.`:""}`}
 const problems=[...R.failed.map(f=>f.host+": not collected. "+f.error),...R.warnings.map(w=>w.host+": "+w.error)];
 if(problems.length){const n=$("notice");n.hidden=false;n.append(h("h2","⚠ Incomplete data"));const ul=h("ul");problems.forEach(p=>ul.append(h("li",p)));n.append(ul)}
+$("heattitle").textContent=cap(FIELDS[0][0].toLowerCase())+" by "+SPEC.item+" over time";$("alltitle").textContent="All "+SPEC.items;$("itemword").textContent=cap(SPEC.item);
+$("only").parentElement.hidden=!JUDGED;
+GROUPS.forEach((g,i)=>$("group").append(h("option",g.fields.map(f=>FIELDS[f][0].toLowerCase()).join(", "),{value:i})));$("group").onchange=detail;
+$("item").append(h("option","All "+SPEC.items,{value:""}));[...new Set(ALL.map(l=>l.item))].sort().forEach(x=>$("item").append(h("option",x,{value:x})));
 $("host").append(h("option","All hosts",{value:""}));[...new Set(ALL.map(l=>l.host))].sort().forEach(x=>$("host").append(h("option",x,{value:x})));
-const step=T/4,r1=v=>+v.toFixed(1);[0,1,2,3].forEach(i=>key(`var(--h${i})`,`${r1(i*step)} to ${r1((i+1)*step)}%`));key("var(--crit)",`Saturated, ${T}% or more`);
+const SCALE=JUDGED?T:ALL.reduce((a,l)=>l.all.reduce((b,p)=>Math.max(b,p[2]),a),0)||1,step=SCALE/4;[0,1,2,3].forEach(i=>key(`var(--h${i})`,`${fmt(i*step)} to ${fmt((i+1)*step)}`));if(JUDGED)key("var(--crit)",`Over the limit, ${fmt(T)} or more`);
 function key(c,t){const s=h("span");s.append(h("i",null,{style:"background:"+c}),document.createTextNode(t));$("heatkey").append(s)}
 const note=h("span","Blank: no data");$("heatkey").append(note);
 const pad=n=>String(n).padStart(2,"0"),stamp=t=>{const d=new Date(t*1000);return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`};
 for(const id of ["from","to"]){$(id).min=stamp(FULL[0]);$(id).max=stamp(FULL[1])}
 for(const id of ["from","to","s1","s2"])$(id).onchange=applyTime;
-$("reset").onclick=()=>{for(const id of ["from","to","s1","s2"])$(id).value="";applyTime()};
-$("host").onchange=$("only").onchange=render;let timer;addEventListener("resize",()=>{clearTimeout(timer);timer=setTimeout(render,100)});applyTime();
+$("reset").onclick=()=>{for(const id of ["from","to","s1","s2"])$(id).value="";$("host").value=$("item").value="";$("only").checked=false;applyTime()};
+$("host").onchange=$("item").onchange=$("only").onchange=render;let timer;addEventListener("resize",()=>{clearTimeout(timer);timer=setTimeout(render,100)});applyTime();
 </script></body></html>

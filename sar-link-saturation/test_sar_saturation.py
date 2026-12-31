@@ -3,28 +3,27 @@ import re
 import unittest
 from datetime import datetime
 
-from sar_agent import parse_sadf
+from sar_agent import METRICS, parse_sadf
 from sar_saturation import (
-    build_links, find_events, in_windows, parse_dates, parse_slot, slot_windows)
-from sar_top import Model, braille, peak_in
+    build_links, demo_links, describe_dates, find_events, fmt, in_windows, parse_dates, parse_slot, slot_windows)
+from sar_top import Model, braille, matches, peak_in
 
 NONE = re.compile("^$")
 
 
 def sample(ts, rx=0, tx=0, ifutil=0, interval=60):
-    return {"iface": "eth0", "ts": ts, "interval": interval, "rx_kb": rx, "tx_kb": tx,
-            "ifutil": ifutil, "drops": 0}
+    return ["eth0", ts, interval, ifutil, rx, tx, 0]
 
 
 def build(samples, host=None, links=None):
     return build_links({"name": "h", **(host or {})}, {"samples": samples, "links": links or {}},
-                       0, 10**10, NONE)
+                       "network", 0, 10**10, NONE)
 
 
 class Tests(unittest.TestCase):
     def events(self, utils, threshold=80):
-        points = [[ts, 60, u, 0, u, 0] for ts, u in utils]
-        return find_events({"host": "h", "iface": "e", "points": points}, threshold)
+        points = [[ts, 60, u, u, 0, 0, 0, 0] for ts, u in utils]
+        return find_events({"host": "h", "item": "e", "points": points}, "network", threshold)
 
     def test_events_merge_and_cover_the_interval(self):
         (e,) = self.events([(60, 10), (120, 80), (180, 95), (240, 20)])
@@ -44,23 +43,49 @@ class Tests(unittest.TestCase):
     def test_override_speed(self):
         # 1 Gbit/s = 122070.3125 KiB/s
         links, _ = build([sample(60, rx=122070.3125, ifutil=10)], {"speed_mbps": {"eth0": 1000}})
-        self.assertAlmostEqual(links[0]["points"][0][4], 100)
+        self.assertAlmostEqual(links[0]["points"][0][2], 100)
 
     def test_half_duplex_adds_directions(self):
         links, _ = build([sample(60, rx=6103.515625, tx=6103.515625)],
                          links={"eth0": {"speed_mbps": 100, "duplex": "half"}})
-        self.assertEqual(links[0]["points"][0][2:5], [50, 50, 100])
+        self.assertEqual(links[0]["points"][0][2:5], [100, 50, 50])
 
     def test_recorded_ifutil_beats_current_speed(self):
         links, _ = build([sample(60, tx=1000, ifutil=90)], links={"eth0": {"speed_mbps": 10000}})
-        self.assertEqual(links[0]["points"][0][3:5], [90, 90])
+        self.assertEqual(links[0]["points"][0][2:5], [90, 0, 90])
 
     def test_parse_rejects_local_time(self):
         doc = {"sysstat": {"hosts": [{"statistics": [{
             "timestamp": {"date": "2026-01-01", "time": "00:00:00", "utc": 0, "interval": 60},
-            "network": {"net-dev": []}}]}]}}
+            "queue": {"ldavg-1": 1, "ldavg-5": 1, "ldavg-15": 1, "runq-sz": 0}}]}]}}
         with self.assertRaises(ValueError):
-            parse_sadf(doc)
+            parse_sadf(doc, "load")
+
+    def test_memory_does_not_count_cache_as_used(self):
+        (name, values), = METRICS["memory"]["parse"]({"memory": {
+            "memused": 900, "memused-percent": 90.0, "avail": 600}}, 1)
+        self.assertEqual((name, values[0]), ("RAM", 40.0))
+
+    def test_load_is_relative_to_cpus(self):
+        (_, values), = METRICS["load"]["parse"]({"queue": {
+            "ldavg-1": 6, "ldavg-5": 1, "ldavg-15": 1, "runq-sz": 0}}, 4)
+        self.assertEqual(values[0], 150)
+
+    def test_every_metric_matches_its_fields(self):
+        for name, spec in METRICS.items():
+            for link in demo_links(name, 0, 3600):
+                self.assertEqual(len(link["points"][0]), 2 + len(spec["fields"]), name)
+
+    def test_event_names_the_main_part(self):
+        link = {"host": "h", "item": "all", "points": [[60, 60, 95, 20, 70, 3, 5]]}
+        (e,) = find_events(link, "cpu", 80)
+        self.assertEqual((e["mainly"], e["extra"]), ("SYSTEM", 3))
+        self.assertEqual(find_events(link, "cpu", None), [])
+
+    def test_fmt(self):
+        self.assertEqual([fmt(None, "%"), fmt(97.04, "%"), fmt(1536, "kB/s"), fmt(9400, "Mbit/s"),
+                          fmt(1200, "/s"), fmt(3, "")],
+                         ["--", "97.0%", "1.5M/s", "9.4Gb/s", "1.2k/s", "3"])
 
 
 def local(text):
@@ -74,6 +99,12 @@ class TimeFilterTests(unittest.TestCase):
                          (local("2026-03-01"), local("2026-03-04")))
         self.assertEqual(parse_dates("2026-03-01 09:30..2026-03-01 11:00"),
                          (local("2026-03-01 09:30"), local("2026-03-01 11:00")))
+
+    def test_dates_round_trip_through_text(self):
+        for text in ("2026-03-01", "2026-03-01..2026-03-03", "2026-03-01..",
+                     "2026-03-01 09:30..2026-03-01 11:00"):
+            args = argparse.Namespace(date=parse_dates(text), start=None, end=None, since=60)
+            self.assertEqual(describe_dates(args), text)
 
     def test_bad_input_is_rejected(self):
         for parse, text in ((parse_dates, "30/12/2026"), (parse_dates, ""),
@@ -101,20 +132,21 @@ class TimeFilterTests(unittest.TestCase):
 class ModelTests(unittest.TestCase):
     def setUp(self):
         def link(host, iface, busy):
-            points = [[t, 60, 95 if t in busy else 10, 5, 95 if t in busy else 10, 0]
+            points = [[t, 60, 95 if t in busy else 10, 95 if t in busy else 10, 5, 0, 0, 0]
                       for t in range(60, 6001, 60)]
-            return {"host": host, "iface": iface, "speed": 1000, "points": points}
+            return {"host": host, "item": iface, "speed": 1000, "points": points}
         links = [link("a", "eth0", {600, 3000}), link("a", "eth1", set()), link("b", "eth0", {600})]
         self.report = {"start": 0, "end": 6000, "links": links, "failed": [], "warnings": [],
-                       "slot": None,
-                       "events": sorted((e for x in links for e in find_events(x, 80)),
+                       "slot": None, "metric": "network", "threshold": 80,
+                       "spec": METRICS["network"],
+                       "events": sorted((e for x in links for e in find_events(x, "network", 80)),
                                         key=lambda e: e["start"])}
-        self.m = Model(80)
+        self.m = Model()
         self.m.columns = 100
         self.m.load(self.report)
 
     def test_opens_on_worst_link_at_the_end(self):
-        self.assertEqual((self.m.host, self.m.iface, self.m.column), ("a", "eth0", 99))
+        self.assertEqual((self.m.host, self.m.item, self.m.column), ("a", "eth0", 99))
 
     def test_event_jumps_show_the_saturated_value(self):
         for expected in (2940, 540):
@@ -146,9 +178,23 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(self.m.at_cursor(self.m.top()[0])[0], 95)
 
     def test_host_change_moves_to_an_existing_interface(self):
-        self.m.iface = "eth1"
+        self.m.item = "eth1"
         self.m.select(1)
-        self.assertEqual((self.m.host, self.m.iface), ("b", "eth0"))
+        self.assertEqual((self.m.host, self.m.item), ("b", "eth0"))
+
+    def test_matches(self):
+        names = {"eth1", "eth10", "lo"}
+        self.assertTrue(matches("eth", "eth10", names))
+        self.assertFalse(matches("eth1", "eth10", names))
+        self.assertTrue(matches("lo, eth1", "eth1", names))
+
+    def test_filters(self):
+        self.m.item_filter = "eth1"
+        self.m.fix_selection()
+        self.assertEqual((self.m.visible_hosts(), self.m.item), (["a"], "eth1"))
+        self.m.item_filter, self.m.over_only = "", True
+        self.assertEqual([(v["host"], v["item"]) for v in self.m.top()],
+                         [("a", "eth0"), ("b", "eth0")])
 
     def test_peak_in_boundaries_and_gaps(self):
         link = self.m.links["a", "eth0"]

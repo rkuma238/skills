@@ -1,6 +1,6 @@
 # /etc/systemd/system/sar-agent.service
 [Unit]
-Description=sar network history API
+Description=sar history API
 After=network-online.target
 Wants=network-online.target
 
