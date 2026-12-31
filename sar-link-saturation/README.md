@@ -44,6 +44,17 @@ Copy `hosts.example.json` to `hosts.json`, then:
     ./sar_top.py --config hosts.json --host db01 --iface eth0
     ./sar_saturation.py --config hosts.json --since 7d --csv events.csv
 
+### Pick a date and time slot
+
+    ./sar_top.py --config hosts.json --date yesterday
+    ./sar_top.py --config hosts.json --date 2026-12-28..2026-12-30 --slot 09:00-18:00
+    ./sar_top.py --config hosts.json --date "2026-12-30 09:15..2026-12-30 10:45"
+
+`--slot` applies on every day in the range and may run past midnight (`22:00-06:00`).
+Times are local to the machine running the tool. In `sar_top.py` press `d` or `t` to
+change them; the HTML report has the same controls, within the range it was built for.
+How far back you can go depends on how long each host keeps its sar files.
+
 No agent? Save `sadf -j /var/log/sysstat/sa31 -- -n DEV,EDEV` to a file and pass
 `--sadf db01=file.json`, or set `"raw_url": true` for a URL that returns that output.
 
@@ -59,6 +70,8 @@ No agent? Save `sadf -j /var/log/sysstat/sa31 -- -n DEV,EDEV` to a file and pass
 | `n` `N` | next / previous saturation on this interface |
 | `]` `[` | next / previous saturation on any host |
 | `+` `-` | zoom |
+| `d` | filter by date or date range, empty clears |
+| `t` | filter by daily time slot, empty clears |
 | `/` | filter hosts, `Esc` clears |
 | `s` | sort Top |
 | `!` | hosts or interfaces that could not be measured |

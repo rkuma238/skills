@@ -17,7 +17,8 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from datetime import time as daytime
 
 from sar_agent import parse_sadf
 
@@ -111,8 +112,8 @@ def find_events(link, threshold):
 
 
 def demo_links(start, end):
-    """Simulated fleet, for trying the report without any hosts."""
-    rng = random.Random(7)
+    """Simulated fleet. Values depend only on the time, so date filters behave."""
+    # Bursts: (from, to) as a fraction of the local day, level, whether transmitting.
     bursts = {("db01", "eth0"): [(.30, .37, 97, 1), (.80, .82, 88, 1)],
               ("web02", "eth0"): [(.55, .60, 93, 1)],
               ("backup01", "bond0"): [(.08, .22, 99, 0)]}
@@ -120,9 +121,10 @@ def demo_links(start, end):
     for host, iface, speed in (("backup01", "bond0", 20000), ("db01", "eth0", 10000),
                                ("db01", "eth1", 1000), ("db02", "eth0", 10000),
                                ("web01", "eth0", 1000), ("web02", "eth0", 1000)):
-        base, points = rng.uniform(8, 30), []
-        for ts in range(int(start) + 300, int(end) + 1, 300):
-            x = (ts - start) / (end - start)
+        base, points = random.Random(host + iface).uniform(8, 30), []
+        for ts in range((int(start) // 300 + 1) * 300, int(end) + 1, 300):
+            rng, local = random.Random(f"{host}{iface}{ts}"), time.localtime(ts)
+            x = (local.tm_hour * 60 + local.tm_min) / 1440
             rx, tx = (max(0, base * k * (1 + .5 * math.sin(x * 6.3 - 2)) + rng.gauss(0, 3))
                       for k in (1, .6))
             drops = 0
@@ -166,6 +168,73 @@ def when(text):
         raise argparse.ArgumentTypeError(f"not an ISO date/time: {text}")
 
 
+def parse_dates(text):
+    """'2026-12-30', 'today', 'yesterday' or 'A..B' -> (start, end) epoch seconds.
+
+    A and B may carry a time ('2026-12-30 09:00'). An end date without one is inclusive.
+    """
+    named = {"today": date.today(), "yesterday": date.today() - timedelta(days=1)}
+
+    def bound(part, is_end):
+        part = part.strip()
+        try:
+            day = named.get(part) or date.fromisoformat(part)
+        except ValueError:
+            return datetime.fromisoformat(part).timestamp()
+        return datetime.combine(day + timedelta(days=is_end), daytime()).timestamp()
+
+    first, sep, last = text.partition("..")
+    try:
+        start, end = bound(first, False), bound(last if sep else first, True)
+    except (ValueError, OverflowError, OSError):
+        raise argparse.ArgumentTypeError(
+            "use YYYY-MM-DD, today, yesterday, or FROM..TO") from None
+    if start >= end:
+        raise argparse.ArgumentTypeError("the first date must be before the last")
+    return start, end
+
+
+def parse_slot(text):
+    """'09:00-18:00' -> (time, time). '22:00-06:00' runs past midnight."""
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})", text.strip())
+    try:
+        h1, m1, h2, m2 = map(int, match.groups())
+        slot = daytime(h1, m1), daytime(0 if h2 == 24 and m2 == 0 else h2, m2)
+    except (AttributeError, ValueError):
+        raise argparse.ArgumentTypeError("use HH:MM-HH:MM, e.g. 09:00-18:00") from None
+    if slot[0] == slot[1]:
+        raise argparse.ArgumentTypeError("the slot must start and end at different times")
+    return slot
+
+
+def slot_windows(slot, start, end):
+    """Every daily occurrence of a slot, in local time, clipped to [start, end]."""
+    windows = []
+    day, last = date.fromtimestamp(start) - timedelta(days=1), date.fromtimestamp(end)
+    while day <= last:
+        closes = day + timedelta(days=slot[1] <= slot[0])
+        a = max(start, datetime.combine(day, slot[0]).timestamp())
+        b = min(end, datetime.combine(closes, slot[1]).timestamp())
+        if a < b:
+            windows.append((a, b))
+        day += timedelta(days=1)
+    return windows
+
+
+def in_windows(points, windows):
+    """Keep samples whose midpoint falls in a window. Both lists are in time order."""
+    kept, i = [], 0
+    for p in points:
+        middle = p[0] - p[1] / 2
+        while i < len(windows) and windows[i][1] <= middle:
+            i += 1
+        if i == len(windows):
+            break
+        if windows[i][0] <= middle:
+            kept.append(p)
+    return kept
+
+
 def duration(text):
     match = re.fullmatch(r"(\d+)([mhd])", text)
     if not match or not int(match[1]):
@@ -196,6 +265,10 @@ def add_source_args(ap):
     ap.add_argument("--since", type=duration, default=86400, help="e.g. 90m, 24h, 7d (default 24h)")
     ap.add_argument("--from", dest="start", type=when, help="ISO start time; overrides --since")
     ap.add_argument("--to", dest="end", type=when, help="ISO end time (default now)")
+    ap.add_argument("--date", type=parse_dates, metavar="DATES",
+                    help="2026-12-30, today, yesterday, or 2026-12-28..2026-12-30")
+    ap.add_argument("--slot", type=parse_slot, metavar="HH:MM-HH:MM",
+                    help="only this local time of day, on every day in the range")
     ap.add_argument("--threshold", type=float, default=80, help="saturated at/above this %% (default 80)")
     ap.add_argument("--exclude", type=re.compile, default=re.compile(DEFAULT_EXCLUDE),
                     help="regex of interfaces to skip")
@@ -204,12 +277,27 @@ def add_source_args(ap):
 
 def collect(args):
     """Gather every source and return the report. Raises ValueError on bad options."""
-    end = args.end if args.end is not None else time.time()
-    start = args.start if args.start is not None else end - args.since
+    now = time.time()
+    if args.date:
+        if args.start is not None or args.end is not None:
+            raise ValueError("use either --date or --from/--to")
+        start, end = args.date
+    else:
+        end = args.end if args.end is not None else now
+        start = args.start if args.start is not None else end - args.since
+    if start >= now:
+        raise ValueError("the time range is in the future")
+    end = min(end, now)
     if start >= end:
         raise ValueError("the start time must be before the end time")
     if args.threshold <= 0:
         raise ValueError("--threshold must be above 0")
+    windows = None
+    if args.slot:
+        windows = slot_windows(args.slot, start, end)
+        if not windows:
+            raise ValueError("the time slot does not occur in this range")
+        start, end = windows[0][0], windows[-1][1]
 
     jobs = []  # (host, function returning its payload)
     if args.config:
@@ -256,10 +344,18 @@ def collect(args):
                 warnings += [{"host": name, "error": w} for w in result[1]]
     if args.iface:
         links = [link for link in links if link["iface"] in args.iface]
+    if windows:
+        for link in links:
+            link["points"] = in_windows(link["points"], windows)
+            if not link["points"]:
+                warnings.append({"host": link["host"],
+                                 "error": f"{link['iface']}: no samples in this time slot"})
+    links = [link for link in links if link["points"]]
 
     events = sorted((e for link in links for e in find_events(link, args.threshold)),
                     key=lambda e: e["start"])
     return {"start": start, "end": end, "threshold": args.threshold, "simulated": args.demo,
+            "slot": "-".join(f"{t:%H:%M}" for t in args.slot) if args.slot else None,
             "links": links, "events": events, "failed": failed, "warnings": warnings}
 
 

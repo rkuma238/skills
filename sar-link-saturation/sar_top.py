@@ -13,7 +13,7 @@ import threading
 import time
 from bisect import bisect_right
 
-from sar_saturation import add_source_args, collect
+from sar_saturation import add_source_args, collect, parse_dates, parse_slot
 
 HELP = """\
  PANES      Tab / Shift-Tab   next / previous pane (Hosts, Interfaces, Top)
@@ -25,6 +25,10 @@ HELP = """\
             n N               next / previous saturation on this interface
             ] [               next / previous saturation on any host
             + -               zoom in / out around the cursor
+
+ FILTER     d                 date: 2026-12-30, today, yesterday, or FROM..TO
+            t                 time of day: 09:00-18:00, on every day shown
+                              (Enter on an empty prompt clears it)
 
  OTHER      s                 sort Top by: at cursor, peak, time saturated
             !                 collection problems     r      refresh now
@@ -75,8 +79,9 @@ class Model:
         self.cursor = self.view_start = self.span = 0.0
         self.columns = 60
 
-    def load(self, report):
-        old = self.report
+    def load(self, report, reset=False):
+        """Show a report. reset forgets the old view, for a new time filter."""
+        old = None if reset else self.report
         at_end = old is None or self.cursor >= old["end"] - 1.5 * self.slot
         full = old is None or self.span >= (old["end"] - old["start"]) * 0.999
         self.report = report
@@ -96,7 +101,7 @@ class Model:
         self.span = total if full else min(self.span, total)
         if at_end:
             self.cursor = report["end"]
-        if self.host is None and self.links:  # open on the worst link
+        if self.link is None and (self.host is None or reset) and self.links:  # open on the worst link
             self.host, self.iface = max(self.links, key=lambda k: (
                 self.links[k]["saturated"], self.links[k]["peak"]))
         self.fix_selection()
@@ -234,23 +239,39 @@ class Collector(threading.Thread):
         self.args, self.refresh = args, refresh
         self.wake, self.lock = threading.Event(), threading.Lock()
         self.result, self.error, self.busy = None, None, True
+        self.changed = False  # the time filter changed since the last report shown
 
     def run(self):
         while True:
-            self.busy = True
+            with self.lock:
+                args, self.busy = self.args, True
             try:
-                report, error = collect(self.args), None
+                report, error = collect(args), None
             except Exception as exc:  # shown in the footer; the UI must survive
                 report, error = None, str(exc) or repr(exc)
             with self.lock:
+                if args is not self.args:  # the filter changed meanwhile
+                    self.wake.clear()
+                    continue
                 self.result, self.error, self.busy = report, error, False
             self.wake.wait(self.refresh or None)
             self.wake.clear()
 
+    def filter(self, **changes):
+        """Collect again with different time options."""
+        with self.lock:
+            self.args = argparse.Namespace(**{**vars(self.args), **changes})
+            self.result, self.error, self.busy, self.changed = None, None, True, True
+        self.wake.set()
+
     def take(self):
+        """(new report or None, whether it answers a changed filter)"""
         with self.lock:
             report, self.result = self.result, None
-        return report
+            changed = self.changed
+            if report:
+                self.changed = False
+        return report, changed
 
 
 def clock(ts, seconds=False):
@@ -351,7 +372,8 @@ class Screen:
         self.put(0, 1, "sar-top", curses.color_pair(HEAD) | curses.A_BOLD)
         if m.report:
             r = m.report
-            self.put(0, 10, f"{clock(r['start'])} to {clock(r['end'])}   saturated at "
+            slot = f"  daily {r['slot']}" if r["slot"] else ""
+            self.put(0, 10, f"{clock(r['start'])} to {clock(r['end'])}{slot}   saturated at "
                             f"{m.threshold:g}%   {len(r['events'])} events")
             if r["simulated"]:
                 self.put(0, cols - 17, " SIMULATED DATA ", curses.color_pair(WARN) | curses.A_REVERSE)
@@ -359,11 +381,15 @@ class Screen:
     def footer(self, y, cols):
         c = self.collector
         if self.prompt:
-            return self.put(y, 0, self.prompt[0] + self.prompt[1] + "▏", curses.A_BOLD)
+            kind, typed = self.prompt
+            hint = {"date ": "2026-12-30 | today | yesterday | 2026-12-28..2026-12-30",
+                    "time ": "09:00-18:00"}.get(kind, "") if not typed else ""
+            self.put(y, 0, f"{kind}{typed}▏", curses.A_BOLD)
+            return self.put(y, len(kind) + 2, hint, curses.color_pair(DIM))
         if c.error:
             return self.put(y, 1, "Collection failed: " + c.error, curses.color_pair(CRIT))
         text = self.message or ("Tab pane  j/k select  h/l time  n/N saturation  +/- zoom  "
-                                "/ filter  s sort  ? help  q quit")
+                                "d date  t time  / host  ? help  q quit")
         self.put(y, 1, text, curses.color_pair(DIM) if not self.message else curses.A_BOLD)
         notes = (["collecting…"] if c.busy else []) + (
             [f"! {len(self.m.problems)} problem(s)"] if self.m.problems else [])
@@ -490,6 +516,8 @@ class Screen:
                 if not self.m.visible_hosts():
                     self.m.filter, self.message = "", f"No host matches {text!r}"
                 self.m.fix_selection()
+            elif kind in ("date ", "time "):
+                self.set_time(kind, text.strip())
             elif text in ("q", "q!", "qa"):
                 return False
             elif text:
@@ -499,6 +527,17 @@ class Screen:
         elif isinstance(key, str) and key.isprintable():
             self.prompt = (kind, text + key)
         return True
+
+    def set_time(self, kind, text):
+        """Apply the d or t prompt; empty text clears that filter."""
+        try:
+            if kind == "date ":
+                self.collector.filter(date=parse_dates(text) if text else None,
+                                      start=None, end=None)
+            else:
+                self.collector.filter(slot=parse_slot(text) if text else None)
+        except argparse.ArgumentTypeError as exc:
+            self.message = f"Not changed: {exc}"
 
     def key(self, key):
         """Apply one key press. Returns False to quit."""
@@ -559,6 +598,8 @@ class Screen:
             m.sort = (m.sort + 1) % len(SORTS)
         elif key == "r":
             self.collector.wake.set()
+        elif key in ("d", "t"):
+            self.prompt = ("date " if key == "d" else "time ", "")
         elif key in ("/", ":"):
             self.prompt = (key, "")
         elif key == "\x1b":
@@ -572,9 +613,9 @@ class Screen:
 
     def run(self):
         while True:
-            report = self.collector.take()
+            report, changed = self.collector.take()
             if report:
-                self.m.load(report)
+                self.m.load(report, changed)
             self.draw()
             try:
                 key = self.win.get_wch()

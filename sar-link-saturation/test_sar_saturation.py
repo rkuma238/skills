@@ -1,8 +1,11 @@
+import argparse
 import re
 import unittest
+from datetime import datetime
 
 from sar_agent import parse_sadf
-from sar_saturation import build_links, find_events
+from sar_saturation import (
+    build_links, find_events, in_windows, parse_dates, parse_slot, slot_windows)
 from sar_top import Model, braille, peak_in
 
 NONE = re.compile("^$")
@@ -60,6 +63,41 @@ class Tests(unittest.TestCase):
             parse_sadf(doc)
 
 
+def local(text):
+    return datetime.fromisoformat(text).timestamp()
+
+
+class TimeFilterTests(unittest.TestCase):
+    def test_dates(self):
+        self.assertEqual(parse_dates("2026-03-01"), (local("2026-03-01"), local("2026-03-02")))
+        self.assertEqual(parse_dates("2026-03-01..2026-03-03"),
+                         (local("2026-03-01"), local("2026-03-04")))
+        self.assertEqual(parse_dates("2026-03-01 09:30..2026-03-01 11:00"),
+                         (local("2026-03-01 09:30"), local("2026-03-01 11:00")))
+
+    def test_bad_input_is_rejected(self):
+        for parse, text in ((parse_dates, "30/12/2026"), (parse_dates, ""),
+                            (parse_dates, "2026-03-02..2026-03-01"), (parse_slot, "9-5"),
+                            (parse_slot, "25:00-26:00"), (parse_slot, "09:00-09:00")):
+            with self.assertRaises(argparse.ArgumentTypeError, msg=text):
+                parse(text)
+
+    def test_slot_repeats_daily(self):
+        got = slot_windows(parse_slot("09:00-18:00"), local("2026-03-01 12:00"), local("2026-03-03"))
+        self.assertEqual(got, [(local("2026-03-01 12:00"), local("2026-03-01 18:00")),
+                               (local("2026-03-02 09:00"), local("2026-03-02 18:00"))])
+
+    def test_slot_past_midnight(self):
+        got = slot_windows(parse_slot("22:00-06:00"), local("2026-03-01"), local("2026-03-02"))
+        self.assertEqual(got, [(local("2026-03-01"), local("2026-03-01 06:00")),
+                               (local("2026-03-01 22:00"), local("2026-03-02"))])
+
+    def test_samples_are_kept_by_midpoint(self):
+        points = [[t, 60] for t in range(60, 601, 60)]
+        self.assertEqual([p[0] for p in in_windows(points, [(120, 240), (480, 540)])],
+                         [180, 240, 540])
+
+
 class ModelTests(unittest.TestCase):
     def setUp(self):
         def link(host, iface, busy):
@@ -68,6 +106,7 @@ class ModelTests(unittest.TestCase):
             return {"host": host, "iface": iface, "speed": 1000, "points": points}
         links = [link("a", "eth0", {600, 3000}), link("a", "eth1", set()), link("b", "eth0", {600})]
         self.report = {"start": 0, "end": 6000, "links": links, "failed": [], "warnings": [],
+                       "slot": None,
                        "events": sorted((e for x in links for e in find_events(x, 80)),
                                         key=lambda e: e["start"])}
         self.m = Model(80)

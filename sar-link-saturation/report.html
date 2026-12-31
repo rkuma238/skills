@@ -15,7 +15,7 @@ h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 2px}
 section{background:var(--surface);border:1px solid var(--grid);border-radius:8px;padding:16px;margin:16px 0}
 .notice{border-left:4px solid var(--crit)}.notice ul{margin:4px 0 0;padding-left:20px}
 .filters{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
-select{font:inherit;padding:4px 8px}
+select,input,button{font:inherit;padding:4px 8px}
 .legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--ink2);font-size:12px;margin-bottom:8px}
 .legend i{display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:5px;vertical-align:-1px}
 .legend i.line{height:2px;vertical-align:4px;width:16px}
@@ -33,8 +33,12 @@ padding:6px 10px;font-size:12px;display:none;box-shadow:0 2px 8px #0003}
 </style></head><body><main>
 <h1 id="title"></h1><p class="sub" id="range"></p>
 <section class="notice" id="notice" hidden></section>
-<div class="filters"><label>Host <select id="host"></select></label>
+<div class="filters"><label>From <input type="datetime-local" id="from"></label>
+<label>To <input type="datetime-local" id="to"></label>
+<label>Daily slot <input type="time" id="s1" aria-label="Daily slot start"></label><label>to <input type="time" id="s2" aria-label="Daily slot end"></label>
+<button id="reset">Reset</button><label>Host <select id="host"></select></label>
 <label><input type="checkbox" id="only"> Only links that saturated</label></div>
+<p class="sub" id="fnote" role="status"></p>
 <section><h2>When each link was busy</h2><p class="sub">Highest utilisation in each time slot. Select a row to see it below.</p>
 <div class="legend" id="heatkey"></div><div class="scroll" id="heat"></div></section>
 <section id="detailbox"><h2 id="dtitle"></h2><p class="sub">Utilisation, % of link speed, averaged over each sar interval</p>
@@ -56,11 +60,33 @@ const fmt=t=>new Date(t*1000).toLocaleString([],{month:"short",day:"numeric",hou
 const pct=v=>v.toFixed(1)+"%";
 const dur=s=>s<60?Math.round(s)+" s":s<3600?Math.round(s/60)+" min":(s/3600).toFixed(1)+" h";
 const speed=m=>m?(m>=1000?m/1000+" Gbit/s":m+" Mbit/s"):"unknown";
-R.links.forEach(l=>{l.name=l.host+" · "+l.iface;l.events=R.events.filter(e=>e.host===l.host&&e.iface===l.iface);
+const ALL=R.links,FULL=[R.start,R.end];ALL.forEach(l=>{l.name=l.host+" · "+l.iface;l.all=l.points});
+// Same rules as find_events() in sar_saturation.py.
+function findEvents(l){const out=[];let cur=null,last=null;
+  for(const [ts,iv,rx,tx,u,drops] of l.points){const joined=last!==null&&ts-iv-last<=iv*.5;last=ts;
+    if(u<T){cur=null;continue}
+    if(!cur||!joined){cur={host:l.host,iface:l.iface,start:ts-iv,seconds:0,peak:-1,area:0,drops:0};out.push(cur)}
+    cur.end=ts;cur.seconds+=iv;cur.area+=u*iv;cur.drops=Math.max(cur.drops,drops);
+    if(u>cur.peak){cur.peak=u;cur.direction=rx>=tx?"receive":"transmit"}}
+  out.forEach(e=>e.mean=e.seconds?e.area/e.seconds:e.peak);return out}
+const minutes=v=>v?+v.slice(0,2)*60+ +v.slice(3,5):null;
+function applyTime(){
+  const at=id=>$(id).value?new Date($(id).value).getTime()/1000:null,a=at("from")??FULL[0],b=at("to")??FULL[1];
+  const s1=minutes($("s1").value),s2=minutes($("s2").value),half=(s1===null)!==(s2===null);
+  if(a>=b||b<=FULL[0]||a>=FULL[1]){$("fnote").textContent="Not applied: choose a From before To, inside the collected range.";return}
+  if(half||(s1!==null&&s1===s2)){$("fnote").textContent="Not applied: give the daily slot two different times.";return}
+  R.start=Math.max(a,FULL[0]);R.end=Math.min(b,FULL[1]);
+  const inSlot=t=>{if(s1===null)return true;const d=new Date(t*1000),m=d.getHours()*60+d.getMinutes()+d.getSeconds()/60;return s1<s2?m>=s1&&m<s2:m>=s1||m<s2};
+  const whole=R.start===FULL[0]&&R.end===FULL[1];
+  ALL.forEach(l=>{l.points=l.all.filter(p=>{const t=p[0]-p[1]/2;return(whole||t>=R.start&&t<R.end)&&inSlot(t)});l.events=findEvents(l);
   l.sat=l.events.reduce((a,e)=>a+e.seconds,0);l.peak=l.points.reduce((a,p)=>Math.max(a,p[4]),0);
   const w=l.points.reduce((a,p)=>a+p[1],0);l.mean=w?l.points.reduce((a,p)=>a+p[4]*p[1],0)/w:0});
-R.links.sort((a,b)=>b.sat-a.sat||b.peak-a.peak);
-let picked=R.links[0];
+  R.links=ALL.filter(l=>l.points.length).sort((a,b)=>b.sat-a.sat||b.peak-a.peak);
+  R.events=R.links.flatMap(l=>l.events).sort((a,b)=>a.start-b.start);
+  const lost=ALL.length-R.links.length;
+  $("fnote").textContent=(s1!==null?`Showing ${$("s1").value} to ${$("s2").value} on each day. `:"")+(lost?`${lost} link${lost>1?"s have":" has"} no samples in this selection.`:"");
+  headline();render()}
+let picked=null;
 
 function tip(ev,lines){const t=$("tip");t.replaceChildren();lines.forEach((x,i)=>t.append(h(i?"div":"b",x)));
   t.style.display="block";const r=t.getBoundingClientRect();
@@ -135,14 +161,18 @@ function render(){const list=visible();if(!list.includes(picked))picked=list[0];
   table($("links"),[["Host"],["Interface"],["Speed",1],["Peak",1],["Mean",1],["Time saturated",1],["Longest sar interval",1]],
     list.map(l=>[l.host,l.iface,speed(l.speed),pct(l.peak),pct(l.mean),dur(l.sat),dur(l.points.reduce((a,p)=>Math.max(a,p[1]),0))]),"No links.")}
 
-const hot=new Set(R.events.map(e=>e.host)),hotLinks=R.links.filter(l=>l.sat).length;
-$("title").textContent=(R.simulated?"[Simulated data] ":"")+(R.events.length?`${hotLinks} link${hotLinks>1?"s":""} on ${hot.size} host${hot.size>1?"s":""} reached ${T}% of capacity`:`No link reached ${T}% of capacity`);
-$("range").textContent=`${fmt(R.start)} to ${fmt(R.end)}, times in ${Intl.DateTimeFormat().resolvedOptions().timeZone}. ${R.links.length} links measured.`;
+function headline(){const hot=new Set(R.events.map(e=>e.host)),hotLinks=R.links.filter(l=>l.sat).length;
+$("title").textContent=(R.simulated?"[Simulated data] ":"")+(R.events.length?`${hotLinks} link${hotLinks>1?"s":""} on ${hot.size} host${hot.size>1?"s":""} reached ${T}% of capacity`:R.links.length?`No link reached ${T}% of capacity`:"No data in this selection");
+$("range").textContent=`${fmt(R.start)} to ${fmt(R.end)}, times in ${Intl.DateTimeFormat().resolvedOptions().timeZone}. ${R.links.length} links measured.${R.slot?` Collected for ${R.slot} daily only.`:""}`}
 const problems=[...R.failed.map(f=>f.host+": not collected. "+f.error),...R.warnings.map(w=>w.host+": "+w.error)];
 if(problems.length){const n=$("notice");n.hidden=false;n.append(h("h2","⚠ Incomplete data"));const ul=h("ul");problems.forEach(p=>ul.append(h("li",p)));n.append(ul)}
-$("host").append(h("option","All hosts",{value:""}));[...new Set(R.links.map(l=>l.host))].sort().forEach(x=>$("host").append(h("option",x,{value:x})));
+$("host").append(h("option","All hosts",{value:""}));[...new Set(ALL.map(l=>l.host))].sort().forEach(x=>$("host").append(h("option",x,{value:x})));
 const step=T/4,r1=v=>+v.toFixed(1);[0,1,2,3].forEach(i=>key(`var(--h${i})`,`${r1(i*step)} to ${r1((i+1)*step)}%`));key("var(--crit)",`Saturated, ${T}% or more`);
 function key(c,t){const s=h("span");s.append(h("i",null,{style:"background:"+c}),document.createTextNode(t));$("heatkey").append(s)}
 const note=h("span","Blank: no data");$("heatkey").append(note);
-$("host").onchange=$("only").onchange=render;let timer;addEventListener("resize",()=>{clearTimeout(timer);timer=setTimeout(render,100)});render();
+const pad=n=>String(n).padStart(2,"0"),stamp=t=>{const d=new Date(t*1000);return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`};
+for(const id of ["from","to"]){$(id).min=stamp(FULL[0]);$(id).max=stamp(FULL[1])}
+for(const id of ["from","to","s1","s2"])$(id).onchange=applyTime;
+$("reset").onclick=()=>{for(const id of ["from","to","s1","s2"])$(id).value="";applyTime()};
+$("host").onchange=$("only").onchange=render;let timer;addEventListener("resize",()=>{clearTimeout(timer);timer=setTimeout(render,100)});applyTime();
 </script></body></html>
