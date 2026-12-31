@@ -109,9 +109,9 @@ How far back you can go depends on how long each host keeps its sar files.
 | Key | Action |
 |---|---|
 | `Tab` | switch between the items and the times over the limit |
-| `j` `k` `gg` `G` | move; choosing a time moves the graph there |
+| `j` `k` or up/down arrows, `gg` `G` | move; choosing a time moves the graph there |
 | `v` `V` | next / previous pair of graphs |
-| `h` `l` `H` `L` `0` `$` | move along the timeline |
+| `h` `l` or left/right arrows, `H` `L` `0` `$` | move along the timeline |
 | `n` `N` | next / previous time this item was over the limit |
 | `]` `[` | the same for any item shown |
 | `+` `-` | zoom |

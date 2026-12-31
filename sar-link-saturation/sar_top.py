@@ -30,7 +30,7 @@ HELP = """\
             f  walk along the filter bar: h l move, Enter change, x clear, X clear all
 
  WINDOWS    Tab                  switch between the items and the times over the limit
-            j k  gg G            move; in the times window the graph follows
+            j k or arrows, gg G  move; in the times window the graph follows
             v V                  next / previous pair of graphs
             s                    sort items by: value at cursor, peak, time over limit
 
@@ -59,6 +59,9 @@ PROMPTS = {"date": "2026-12-30 | yesterday | 2026-12-28..2026-12-30 | 2026-12-30
 DOTS = ((0x40, 0x04, 0x02, 0x01), (0x80, 0x20, 0x10, 0x08))
 GOOD, WARN, CRIT, DIM, HEAD = 1, 2, 3, 4, 5
 ENTER = ("\n", "\r", curses.KEY_ENTER)
+# Last letter of the escape sequences that curses may leave to us.
+ARROWS = {"A": curses.KEY_UP, "B": curses.KEY_DOWN, "C": curses.KEY_RIGHT, "D": curses.KEY_LEFT,
+          "Z": curses.KEY_BTAB}
 BACKSPACE = ("\x7f", "\b", curses.KEY_BACKSPACE)
 
 
@@ -323,6 +326,7 @@ class Screen:
         self.range_text = describe_dates(args)
         self.limit = args.threshold
         self.count = self.pending = self.message = ""
+        self.queued = []  # keys read ahead by read_key()
         self.prompt = None  # (kind, text) while typing
         self.overlay = None  # (title, lines)
         self.picker = None  # {"kind", "choice", "find"}
@@ -928,6 +932,35 @@ class Screen:
             m.item_filter, m.over_only, m.event = "", False, -1
             m.fix_selection()
 
+    def read_key(self):
+        """Next key, or None if there was none within the timeout.
+
+        curses only knows the arrow keys in the form that terminfo lists, and only if the
+        whole sequence arrives at once. Otherwise it hands us a bare Esc and the rest.
+        """
+        if self.queued:
+            return self.queued.pop(0)
+        try:
+            key = self.win.get_wch()
+        except curses.error:
+            return None
+        if key != "\x1b":
+            return key
+        self.win.timeout(150)
+        try:
+            follow = self.win.get_wch()
+            if follow not in ("[", "O"):
+                self.queued.append(follow)
+                return key
+            key = self.win.get_wch()
+            while isinstance(key, str) and (key.isdecimal() or key == ";"):  # e.g. Ctrl-arrow
+                key = self.win.get_wch()
+            return ARROWS.get(key)
+        except curses.error:  # nothing followed: a real Esc
+            return key
+        finally:
+            self.win.timeout(250)
+
     def run(self):
         drawn = None
         while True:
@@ -942,9 +975,8 @@ class Screen:
             if report or state != drawn:
                 self.draw()
                 drawn = state
-            try:
-                key = self.win.get_wch()
-            except curses.error:  # no key within the timeout
+            key = self.read_key()
+            if key is None:
                 continue
             drawn = None
             if not self.key(key):
