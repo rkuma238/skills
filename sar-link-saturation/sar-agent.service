@@ -1,0 +1,18 @@
+# /etc/systemd/system/sar-agent.service
+[Unit]
+Description=sar network history API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# /etc/sar-agent.env (mode 0600) holds: SAR_TOKEN=<long random string>
+EnvironmentFile=/etc/sar-agent.env
+ExecStart=/usr/bin/python3 /opt/sar-agent/sar_agent.py --bind 0.0.0.0
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

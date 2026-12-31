@@ -1,0 +1,8 @@
+{
+  "hosts": [
+    {"name": "web01", "url": "https://web01.example.com:8099", "token_env": "SAR_TOKEN"},
+    {"name": "cloud-vm", "url": "https://10.0.0.12:8099", "token_env": "SAR_TOKEN",
+     "speed_mbps": {"eth0": 5000}},
+    {"name": "legacy", "url": "https://metrics.example.com/legacy/sadf.json", "raw_url": true}
+  ]
+}

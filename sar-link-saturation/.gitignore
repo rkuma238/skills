@@ -1,0 +1,4 @@
+__pycache__/
+hosts.json
+saturation.html
+*.csv
