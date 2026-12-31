@@ -386,11 +386,11 @@ def load_config(path):
     return hosts
 
 
-def add_source_args(ap):
+def add_source_args(ap, more_metrics=()):
     """Options that say where samples come from; shared with sar_top.py."""
     ap.add_argument("--config", help="JSON file listing hosts (see hosts.example.json)")
-    ap.add_argument("--metric", choices=METRICS, metavar="NAME",
-                    help="what to look at: " + ", ".join(METRICS))
+    ap.add_argument("--metric", choices=[*more_metrics, *METRICS], metavar="NAME",
+                    help="what to look at: " + ", ".join([*more_metrics, *METRICS]))
     ap.add_argument("--demo", action="store_true", help="use simulated data")
     ap.add_argument("--host", action="append", help="only this host; repeatable")
     ap.add_argument("--item", action="append", metavar="NAME",
@@ -474,13 +474,14 @@ def collect(args, cache=None):
         try:
             return host["name"], build_links(host, get(), metric, start, end, exclude), None
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            return host["name"], None, str(exc) or repr(exc)
+            down = isinstance(exc, OSError)  # no answer at all, as opposed to an error reply
+            return host["name"], None, {"error": str(exc) or repr(exc), "down": down}
 
     warnings, failed = [], []
     with ThreadPoolExecutor(max_workers=16) as pool:
         for name, result, error in pool.map(run, jobs):
             if error:
-                failed.append({"host": name, "error": error})
+                failed.append({"host": name, **error})
             else:
                 links += result[0]
                 warnings += [{"host": name, "error": w} for w in result[1]]
@@ -510,6 +511,46 @@ def collect(args, cache=None):
             "spec": {k: v for k, v in spec.items() if k != "parse"}, "simulated": args.demo,
             "slot": "-".join(f"{t:%H:%M}" for t in args.slot) if args.slot else None,
             "links": links, "events": events, "failed": failed, "warnings": warnings}
+
+
+def collect_all(args, caches, stopped=lambda: False):
+    """Everything that went over its own limit, for every parameter that has one.
+
+    Asks for one parameter at a time, to stay light on the hosts. caches maps a parameter
+    to its collect() cache. Returns None if stopped() becomes true on the way.
+    """
+    hosts = args.host or host_names(args)
+    events, counts, problems, starts, ends = [], {}, [], [], []
+    for metric, spec in METRICS.items():
+        if spec["limit"] is None:
+            continue
+        counts[metric] = 0
+        if stopped():
+            return None
+        if not hosts:
+            continue
+        report = collect(argparse.Namespace(**{
+            **vars(args), "metric": metric, "threshold": None, "host": hosts}),
+            caches.setdefault(metric, {}))
+        counts[metric] = len(report["links"])
+        if report["links"] or not starts:
+            starts.append(report["start"])
+        ends.append(report["end"])
+        found = report["events"]
+        if metric == "cpu":  # a core adds nothing while all CPUs together are over the limit
+            whole = [e for e in found if e["item"] == "all"]
+            found = [e for e in found if e["item"] == "all" or not any(
+                w["host"] == e["host"] and w["start"] <= e["start"] and e["end"] <= w["end"]
+                for w in whole)]
+        events += [{**e, "metric": metric} for e in found]
+        problems += [f"{w['host']}, {spec['title']}: {w['error']}" for w in report["warnings"]]
+        for f in report["failed"]:
+            if f["down"]:  # do not wait for the timeout again with every parameter
+                hosts = [h for h in hosts if h != f["host"]]
+            rest = " and the parameters after it" if f["down"] else ""
+            problems.append(f"{f['host']}, {spec['title']}{rest}: not collected. {f['error']}")
+    return {"metric": "all", "start": min(starts), "end": max(ends), "events": events,
+            "counts": counts, "problems": problems}
 
 
 def main():

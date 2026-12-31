@@ -3,13 +3,17 @@
 Collects `sar` history from your hosts over HTTP and shows what ran out, on which host,
 and when.
 
-1. Choose a parameter: CPU, memory, disk, network and so on.
+1. Choose a parameter: CPU, memory, disk, network and so on. Or choose **All
+   saturations** to list everything that went over its limit; `Enter` there opens the
+   graphs at that moment, and `Backspace` comes back.
 2. Choose a host, or all hosts. Only what you choose is fetched.
 3. Three windows open: graphs, items (interfaces, disks, cores...) and times over the
    limit. The Filters window on top shows the parameter, host, range, time slot, item and
    limit, each with the key that changes it.
 
 ![Network on one host, simulated data](docs/sar-top.png)
+
+![All saturations, simulated data](docs/all-saturations.png)
 
 | File | Runs on | Purpose |
 |---|---|---|
@@ -36,6 +40,10 @@ Python 3.8+ and sysstat 12+; no Python packages to install.
 | `network` | busier direction / link speed, plus rates and drops | 80% |
 | `pressure` | % of time some task waited for CPU, I/O or memory | 20% |
 | `paging` `tcp` `sockets` `tasks` | rates and counts | none; set `--threshold` |
+
+In `sar_top.py`, `--metric all` (the **All saturations** choice) checks every parameter
+that has a default limit, each against its own. A single core is left out while all CPUs
+together were over the limit.
 
 ## Set up a host
 
@@ -79,7 +87,8 @@ To run it inside Vim: `:terminal ++curwin ./sar_top.py --config hosts.json`
   at the lowest priority. It stores nothing.
 - On your machine: nothing is written to disk by `sar_top.py`. It asks each host for the
   full range once, then only for new samples, and only when one is due. It keeps the
-  data of the open parameter only.
+  data of the open parameter only. **All saturations** fetches and keeps seven parameters,
+  one after the other; a `raw_url` host sends its whole file for each of them.
 
 `sar_saturation.py` exits 1 if any host could not be collected.
 

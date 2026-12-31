@@ -6,8 +6,9 @@ from datetime import datetime
 
 from sar_agent import METRICS, parse_sadf
 from sar_saturation import (
-    build_links, demo_links, describe_dates, fetch_new, find_events, fmt, in_windows, parse_dates, parse_slot, slot_windows)
-from sar_top import Model, braille, matches, peak_in
+    build_links, collect_all, demo_links, describe_dates, fetch_new, find_events, fmt, in_windows,
+    parse_dates, parse_slot, slot_windows)
+from sar_top import Model, Overview, braille, matches, peak_in
 
 NONE = re.compile("^$")
 
@@ -149,6 +150,64 @@ class TimeFilterTests(unittest.TestCase):
                          [180, 240, 540])
 
 
+class AllSaturationsTests(unittest.TestCase):
+    def collect(self, find, args=None, **more):
+        """collect_all() with find(metric, hosts) in place of collect()."""
+        asked = []
+
+        def fake(args, cache):
+            asked.append((args.metric, list(args.host)))
+            return {"links": [1], "start": 0, "end": 100, "events": [], "failed": [],
+                    "warnings": [], **find(args.metric)}
+        with mock.patch("sar_saturation.collect", fake):
+            args = argparse.Namespace(host=["a", "b"], threshold=5)
+            return collect_all(args, {}, **more), asked
+
+    @staticmethod
+    def event(host, item, start, end, peak=95, **more):
+        return {"host": host, "item": item, "start": start, "end": end, "peak": peak,
+                "seconds": end - start, **more}
+
+    def test_checks_every_parameter_with_a_limit(self):
+        report, asked = self.collect(lambda m: {"links": []} if m == "pressure" else {})
+        self.assertEqual([m for m, _ in asked], [m for m in METRICS if METRICS[m]["limit"]])
+        self.assertEqual((report["counts"]["pressure"], report["counts"]["disk"]), (0, 1))
+
+    def test_unreachable_host_is_asked_once(self):
+        def find(metric):
+            return {"failed": [{"host": "a", "error": "refused", "down": True}]} if metric == "cpu" else {}
+        report, asked = self.collect(find)
+        self.assertEqual([h for _, h in asked], [["a", "b"]] + [["b"]] * (len(asked) - 1))
+        self.assertEqual(len(report["problems"]), 1)
+
+    def test_cores_are_left_out_only_while_all_cpus_are_over(self):
+        events = [self.event("a", "all", 10, 50), self.event("a", "1", 20, 50),
+                  self.event("a", "2", 5, 50), self.event("b", "1", 20, 50)]
+        report, _ = self.collect(lambda m: {"events": events} if m == "cpu" else {})
+        self.assertEqual([(e["host"], e["item"]) for e in report["events"]],
+                         [("a", "all"), ("a", "2"), ("b", "1")])
+
+    def test_stops_when_told(self):
+        self.assertEqual(self.collect(lambda m: {}, stopped=lambda: True), (None, []))
+
+    def test_list_sorts_filters_and_keeps_its_place(self):
+        events = [self.event("a", "sda", 10, 90, metric="disk"),
+                  self.event("a", "eth0", 50, 60, metric="network"),
+                  self.event("a", "1", 30, 60, metric="cpu")]
+        o, report = Overview(), {"events": events, "counts": {"cpu": 3, "disk": 1, "network": 1,
+                                                                "memory": 0}}
+        o.load(report)
+        self.assertEqual([e["start"] for e in o.events()], [50, 30, 10])
+        o.selected = 2
+        o.load({**report, "events": events + [self.event("b", "sdb", 95, 99, metric="disk")]})
+        self.assertEqual(o.current["item"], "sda")
+        o.sort = 1
+        self.assertEqual(o.events()[0]["item"], "sda")
+        o.item_filter = "sda"
+        self.assertEqual([(m, None if e is None else len(e)) for m, e in o.summary()],
+                         [("cpu", 0), ("disk", 1), ("network", 0), ("memory", None)])
+
+
 class ModelTests(unittest.TestCase):
     def setUp(self):
         def link(host, iface, busy):
@@ -210,6 +269,10 @@ class ModelTests(unittest.TestCase):
 
     def test_choosing_an_event_moves_the_cursor(self):
         self.m.select_event(2)
+        self.assertEqual((self.m.key, self.m.column), (("a", "eth0"), 49))
+
+    def test_shows_an_event_of_another_report(self):
+        self.m.show({"host": "a", "item": "eth0", "start": 2950})
         self.assertEqual((self.m.key, self.m.column), (("a", "eth0"), 49))
 
     def test_matches(self):

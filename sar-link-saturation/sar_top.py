@@ -4,6 +4,7 @@
 Pick a parameter, then a host, and three windows open: graphs, items, times over the limit.
 
   sar_top.py --config hosts.json
+  sar_top.py --config hosts.json --metric all                  (everything over its limit)
   sar_top.py --config hosts.json --metric disk --host db01     (straight to the windows)
   sar_top.py --config hosts.json --metric disk --host db01 --item sda \\
              --date 2026-12-28..2026-12-30 --slot 09:00-18:00 --threshold 70 --over
@@ -20,7 +21,7 @@ from bisect import bisect_right
 
 from sar_agent import METRICS
 from sar_saturation import (
-    add_source_args, collect, describe_dates, duration as parse_duration, fmt, host_names,
+    add_source_args, collect, collect_all, describe_dates, duration as parse_duration, fmt, host_names,
     parse_dates, parse_slot)
 
 HELP = """\
@@ -44,6 +45,22 @@ HELP = """\
             Esc  clear item filters       ?  this help       q  quit (also :q)
 
  A number before a movement repeats it: 5j, 20l."""
+ALL = "all"  # the parameter choice that lists every saturation
+ALL_TITLE = "All saturations"
+ALL_HELP = """\
+ Every time something went over the limit of its parameter.
+ Paging, TCP, sockets and tasks have no usual limit: not in this list.
+ A core is left out while all CPUs together were over the limit.
+
+ Enter      open the graphs at that moment, or the chosen parameter
+ Backspace  come back here from the graphs
+ Tab        switch between the parameters and the list
+ j k or arrows, gg G   move
+ s          sort the list: newest first, longest first, by parameter
+ p c w d t  change parameter, host, range, dates, time slot
+ /          item name, Esc clears it
+ r  refresh now    !  collection problems    q  quit"""
+ALL_SORTS = ("newest first", "longest first", "by parameter")
 SORTS = ("value at cursor", "peak", "time over limit")
 RANGES = (("1h", "Last hour"), ("6h", "Last 6 hours"), ("24h", "Last 24 hours"),
           ("7d", "Last 7 days"), ("all", "All recorded data"), ("", "Choose dates..."))
@@ -209,6 +226,14 @@ class Model:
             self.key = e["host"], e["item"]
             self.go(e["start"] + min(self.slot, e["seconds"]) / 2)
 
+    def show(self, event):
+        """Select one time over the limit, as found by another report."""
+        mine = [i for i, e in enumerate(self.shown_events())
+                if (e["host"], e["item"]) == (event["host"], event["item"])]
+        if mine:
+            events = self.shown_events()
+            self.select_event(min(mine, key=lambda i: abs(events[i]["start"] - event["start"])))
+
     def set_columns(self, columns):
         self.columns = max(1, columns)
         self.move_time(0)
@@ -251,12 +276,51 @@ class Model:
         return True
 
 
+class Overview:
+    """The list of every saturation, without any curses in it."""
+
+    def __init__(self):
+        self.report, self.selected, self.parameter, self.sort = None, 0, 0, 0
+        self.item_filter = ""
+
+    def load(self, report):
+        chosen = self.current
+        self.report = report
+        self.names = {e["item"].lower() for e in report["events"]}
+        self.keep(chosen)
+
+    @property
+    def current(self):
+        events = self.events() if self.report else []
+        return events[self.selected] if self.selected < len(events) else None
+
+    def keep(self, event):
+        """Stay on an event when the list around it changes."""
+        def same(e):
+            return all(e[k] == event[k] for k in ("metric", "host", "item", "end"))
+        self.selected = next((i for i, e in enumerate(self.events()) if event and same(e)), 0)
+
+    def events(self):
+        shown = [e for e in self.report["events"] if matches(self.item_filter, e["item"], self.names)]
+        order = list(METRICS)
+        return sorted(shown, key=(
+            lambda e: -e["start"], lambda e: -e["seconds"],
+            lambda e: (order.index(e["metric"]), -e["start"]))[self.sort])
+
+    def summary(self):
+        """(parameter, its events or None if there was no data) for each one checked."""
+        events = self.events()
+        return [(metric, [e for e in events if e["metric"] == metric] if count else None)
+                for metric, count in self.report["counts"].items()]
+
+
 class Collector(threading.Thread):
     """Collects in the background so the keys never wait for the network."""
 
     def __init__(self, args, refresh):
         super().__init__(daemon=True)
-        self.args, self.refresh, self.cache = args, refresh, {}
+        self.args, self.refresh = args, refresh
+        self.caches = {}  # parameter: cache of collect()
         self.wake, self.lock = threading.Event(), threading.Lock()
         self.result, self.error, self.busy = None, None, args.metric is not None
         self.changed = False  # the time filter changed since the last report shown
@@ -264,14 +328,18 @@ class Collector(threading.Thread):
     def run(self):
         while True:
             with self.lock:
-                args = self.args
+                args, caches = self.args, self.caches
                 self.busy = args.metric is not None
             if args.metric is None:  # still in the start menu
                 self.wake.wait()
                 self.wake.clear()
                 continue
             try:
-                report, error = collect(args, self.cache), None
+                if args.metric == ALL:
+                    report = collect_all(args, caches, lambda args=args: args is not self.args)
+                else:
+                    report = collect(args, caches.setdefault(args.metric, {}))
+                error = None
             except Exception as exc:  # shown in the footer; the UI must survive
                 report, error = None, str(exc) or repr(exc)
             with self.lock:
@@ -281,6 +349,11 @@ class Collector(threading.Thread):
                 self.result, self.error, self.busy = report, error, False
             self.wake.wait(self.refresh or None)
             self.wake.clear()
+
+    def forget(self):
+        """Drop samples of parameters that are no longer shown."""
+        with self.lock:
+            self.caches = {}
 
     def change(self, reset=True, **options):
         """Collect again with different options. reset: the old view no longer applies."""
@@ -332,6 +405,11 @@ class Screen:
         self.picker = None  # {"kind", "choice", "find"}
         self.bar = None  # selected filter while walking along the bar
         self.window = 0  # 0: items, 1: times over the limit
+        self.all = Overview()
+        self.all.item_filter = model.item_filter
+        self.all_window = 1  # 0: parameters, 1: the list
+        self.origin = None  # (host, item filter) of the list that the graphs were opened from
+        self.goto = None  # event to show once its graphs are loaded
         if not self.metric:
             self.pick("metric")
         elif not self.host_known:
@@ -399,7 +477,22 @@ class Screen:
 
     @property
     def ready(self):
+        if self.listing:
+            return self.all.report is not None
         return bool(self.m.report) and self.m.report["metric"] == self.collector.args.metric
+
+    @property
+    def listing(self):
+        """Whether the screen shows all saturations instead of one parameter."""
+        return self.collector.args.metric == ALL
+
+    @property
+    def problems(self):
+        return self.all.report["problems"] if self.listing else self.m.problems
+
+    @staticmethod
+    def title(metric):
+        return ALL_TITLE if metric == ALL else METRICS[metric]["title"]
 
     def draw(self):
         self.win.erase()
@@ -411,7 +504,11 @@ class Screen:
         self.header(cols)
         top = 1 + self.draw_bar(1, cols)
         self.m.set_columns(cols - 9)
-        if self.ready:
+        if self.ready and self.listing:
+            h = len(self.all.report["counts"]) + 3
+            self.summary_window(top, 0, h, cols)
+            self.list_window(top + h, 0, height - 1 - top - h, cols)
+        elif self.ready:
             room = height - 1 - top
             low = min(room - 11, max(7, room * 2 // 5))  # the graphs need 11 lines
             self.graph(top, 0, room - low, cols)
@@ -419,7 +516,9 @@ class Screen:
             self.item_window(top + room - low, 0, low, cols - right)
             self.event_window(top + room - low, cols - right, low, right)
         elif self.collector.busy:
-            self.put(height // 2, 4, f"Collecting {METRICS[self.collector.args.metric]['title']} data...")
+            what = ("every parameter that has a limit" if self.listing
+                    else METRICS[self.collector.args.metric]["title"] + " data")
+            self.put(height // 2, 4, f"Collecting {what}...")
         if self.picker:
             self.draw_picker(top, height, cols)
         if self.overlay:
@@ -431,24 +530,25 @@ class Screen:
         m = self.m
         self.put(0, 1, "sar-top", curses.color_pair(HEAD) | curses.A_BOLD)
         if self.ready:
-            r = m.report
-            self.put(0, 10, f"{m.spec['title']}   {clock(r['start'])} to {clock(r['end'])}", curses.A_BOLD)
+            r = self.all.report if self.listing else m.report
+            self.put(0, 10, f"{self.title(r['metric'])}   {clock(r['start'])} to {clock(r['end'])}", curses.A_BOLD)
         if self.collector.args.demo:
             self.put(0, cols - 17, " SIMULATED DATA ", curses.color_pair(WARN) | curses.A_REVERSE)
 
     def filter_values(self):
         args = self.collector.args
-        limit = self.m.threshold if self.ready else self.limit
-        unit = METRICS[self.metric]["fields"][0][1] if self.metric else ""
+        listing = self.metric == ALL
+        limit = self.m.threshold if self.ready and not self.listing else self.limit
+        unit = METRICS[self.metric]["fields"][0][1] if self.metric and not listing else ""
         return {
-            "metric": METRICS[self.metric]["title"] if self.metric else "choose",
+            "metric": self.title(self.metric) if self.metric else "choose",
             "host": ",".join(args.host) if args.host else "all" if self.host_known else "choose",
             "range": self.range_text or "last " + duration(args.since).replace(".0", ""),
             "slot": f"{args.slot[0]:%H:%M}-{args.slot[1]:%H:%M}" if args.slot else "all day",
-            "item": self.m.item_filter or "all",
-            "limit": fmt(limit, unit).replace(".0", "") if limit is not None else
+            "item": (self.all if listing else self.m).item_filter or "all",
+            "limit": "per parameter" if listing else fmt(limit, unit).replace(".0", "") if limit is not None else
                      "none" if self.ready else "default",
-            "over": "yes" if self.m.over_only else "no"}
+            "over": "yes" if self.m.over_only or listing else "no"}
 
     def draw_bar(self, y, cols):
         """The Filters window, always visible. Returns the number of lines used."""
@@ -485,11 +585,13 @@ class Screen:
             keys = "j/k move  Enter choose  / find  Esc back  q quit"
         elif self.bar is not None:
             keys = "h/l move  Enter change  x clear  X clear all  Esc done"
+        elif self.listing:
+            keys = "Enter open graphs  j/k select  Tab window  s sort  f filters  ? help  q quit"
         else:
             keys = "f filters  Tab window  j/k select  h/l time  n/N over limit  v graphs  +/- zoom  ? help"
         self.put(y, 1, keys, curses.color_pair(DIM))
         notes = (["collecting..."] if c.busy else []) + (
-            [f"! {len(self.m.problems)} problem(s)"] if self.ready and self.m.problems else [])
+            [f"! {len(self.problems)} problem(s)"] if self.ready and self.problems else [])
         if notes:
             note = " " + "  ".join(notes) + " "
             self.put(y, cols - len(note) - 1, note, curses.color_pair(WARN) | curses.A_BOLD)
@@ -616,6 +718,55 @@ class Screen:
             self.put(row, x + 2 + len(text), name, attr, w - 4 - len(text))
         self.rows(y + 1, x + 1, h - 2, w - 2, events, m.event, self.window == 1, draw)
 
+    def summary_window(self, y, x, h, w):
+        """Every parameter that was checked, also those that never went over."""
+        self.box(y, x, h, w, "Parameters", self.all_window == 0)
+        self.put(y + 1, x + 2, f"{'PARAMETER':<22}{'LIMIT':>6}{'TIMES':>7}{'LONGEST':>9}{'PEAK':>8}  WORST ON",
+                 curses.A_BOLD, w - 4)
+
+        def draw(entry, row, attr):
+            metric, events = entry
+            spec = METRICS[metric]
+            self.put(row, x + 2, f"{spec['title']:<22}{spec['limit']:>5}%", attr)
+            if not events:
+                text = ("  no data" if events is None else "  nothing matches the item filter"
+                        if self.all.item_filter else "  never over the limit")
+                color = DIM if events is None else GOOD
+                return self.put(row, x + 30, text, attr | curses.color_pair(color))
+            worst = max(events, key=lambda e: (e["peak"], e["seconds"]))
+            longest = duration(max(e["seconds"] for e in events))
+            peak = fmt(worst["peak"], spec["fields"][0][1])
+            self.put(row, x + 30, f"{len(events):>7}{longest:>9}{peak:>8}",
+                     attr | curses.color_pair(CRIT))
+            self.put(row, x + 56, f"{worst['host']} {worst['item']}", attr, w - 58)
+        self.rows(y + 2, x + 1, h - 3, w - 2, self.all.summary(), self.all.parameter,
+                  self.all_window == 0, draw)
+
+    def list_window(self, y, x, h, w):
+        """Every time something went over its limit."""
+        events = self.all.events()
+        self.box(y, x, h, w, f"All saturations, {ALL_SORTS[self.all.sort]} ({len(events)})",
+                 self.all_window == 1)
+        if not events:
+            lines = ["Nothing went over its limit in this range."] if any(
+                self.all.report["counts"].values()) else self.problems or ["No data."]
+            for i, line in enumerate(lines[:h - 2]):
+                self.put(y + 1 + i, x + 2, line, 0, w - 4)
+            return
+        host_w = min(20, max(4, *(len(e["host"]) for e in events)) + 2)
+        self.put(y + 1, x + 2, f"{'STARTED':<14}{'LASTED':>6}{'PEAK':>8}  {'PARAMETER':<22}"
+                 f"{'HOST':<{host_w}}ITEM", curses.A_BOLD, w - 4)
+
+        def draw(e, row, attr):
+            spec = METRICS[e["metric"]]
+            self.put(row, x + 2, f"{clock(e['start']):<14}{duration(e['seconds']):>6}", attr)
+            self.put(row, x + 22, f"{fmt(e['peak'], spec['fields'][0][1]):>8}",
+                     attr | curses.color_pair(CRIT))
+            self.put(row, x + 32, spec["title"], attr, 21)
+            self.put(row, x + 54, e["host"], attr, host_w - 1)
+            self.put(row, x + 54 + host_w, e["item"], attr, w - 56 - host_w)
+        self.rows(y + 2, x + 1, h - 3, w - 2, events, self.all.selected, self.all_window == 1, draw)
+
     def draw_picker(self, top, height, cols):
         kind, options = self.picker["kind"], self.options()
         title = {"metric": "Step 1: choose a parameter", "host": "Step 2: choose a host",
@@ -656,7 +807,8 @@ class Screen:
         """(value, text, description) for the open picker."""
         kind, find = self.picker["kind"], self.picker["find"].lower()
         if kind == "metric":
-            rows = [(k, v["title"], v["about"]) for k, v in METRICS.items()]
+            rows = [(ALL, ALL_TITLE, "everything that went over its limit")]
+            rows += [(k, v["title"], v["about"]) for k, v in METRICS.items()]
         elif kind == "host":
             rows = [(None, "All hosts", "compare them")] + [(h, h, "") for h in self.hosts]
         else:
@@ -695,11 +847,17 @@ class Screen:
         if self.metric == args.metric and host == args.host:
             return
         changes = {"host": host}
+        if self.listing:
+            self.all.report = None  # the list of another host would be misleading
         if self.metric != args.metric:
-            if self.ready:  # filters given at launch still apply to the first one opened
+            self.origin = self.goto = self.all.report = None
+            self.collector.forget()
+            if self.ready or args.metric == ALL:
+                # Filters given at launch still apply to the first one opened.
+                self.all.item_filter = ""
                 self.m.item_filter, self.m.over_only = "", False
                 changes["exclude"] = None
-                if METRICS[self.metric]["fields"][0][1] != "%":
+                if self.metric == ALL or METRICS[self.metric]["fields"][0][1] != "%":
                     self.limit = None  # a percentage makes no sense for a rate
             changes.update(metric=self.metric, threshold=self.limit)
         # Cursor and zoom stay, so one moment can be compared across hosts and parameters.
@@ -720,6 +878,14 @@ class Screen:
 
     def set_filter(self, kind, text):
         """Apply what was typed at a prompt; empty text clears the filter."""
+        if kind == "item" and self.listing:
+            before, chosen, self.all.item_filter = self.all.item_filter, self.all.current, text
+            if self.ready and text and not self.all.events():
+                self.all.item_filter = before
+                self.message = f"Not changed: nothing matches {text!r}"
+            if self.ready:
+                self.all.keep(chosen)
+            return
         m, change = self.m, self.collector.change
         try:
             if kind == "date":
@@ -748,6 +914,9 @@ class Screen:
         """Open whatever changes one filter."""
         if name in ("metric", "host", "range"):
             self.pick(name)
+        elif self.listing and name in ("over", "limit"):
+            self.message = ("This list only has items that went over" if name == "over" else
+                            "Each parameter has its own limit here. Open one with Enter to change it")
         elif name == "over":
             self.toggle_over()
         else:
@@ -798,11 +967,52 @@ class Screen:
         return True
 
     def back(self):
-        """One step back: stats, host, parameter."""
-        if not self.picker:
+        """One step back: stats, the list they were opened from, host, parameter."""
+        if not self.picker and self.origin:
+            host, self.m.item_filter = self.origin, ""
+            self.origin = self.goto = self.limit = None
+            self.metric, self.m.over_only = ALL, False
+            self.collector.change(reset=False, metric=ALL, host=host[0], threshold=None)
+        elif not self.picker:
             self.pick("host")
         elif self.picker["kind"] == "host":
             self.pick("metric")
+
+    def open(self, metric, event=None):
+        """Go from the list to the graphs of one parameter, at one event if given."""
+        host = self.collector.args.host
+        self.origin, self.goto, self.metric, self.limit = (host,), event, metric, None
+        self.m.item_filter, self.m.over_only, self.m.event = "", False, -1
+        self.m.report = None  # do not flash an older view of this parameter
+        self.window = 1 if event else 0
+        self.collector.change(metric=metric, threshold=None, host=[event["host"]] if event else host)
+
+    def list_key(self, key, n, first):
+        """Keys of the list of all saturations."""
+        a = self.all
+        field, count = (("selected", len(a.events())) if self.all_window
+                        else ("parameter", len(a.report["counts"])))
+        at, last = getattr(a, field), max(0, count - 1)
+        if key in ("j", curses.KEY_DOWN):
+            setattr(a, field, min(last, at + n))
+        elif key in ("k", curses.KEY_UP):
+            setattr(a, field, max(0, at - n))
+        elif key == "g" and first != "g":
+            self.pending = "g"
+        elif key in ("g", "G"):
+            setattr(a, field, 0 if key == "g" else last)
+        elif key in ("\t", curses.KEY_BTAB):
+            self.all_window = 1 - self.all_window
+        elif key in ENTER and self.all_window == 0:
+            self.open(list(a.report["counts"])[a.parameter])
+        elif key in ENTER and a.current:
+            self.open(a.current["metric"], a.current)
+        elif key == "s":
+            a.sort, a.selected = (a.sort + 1) % len(ALL_SORTS), 0
+        elif key == "!":
+            self.overlay = ("Collection problems", self.problems or ["None. Every host answered."])
+        elif key == "\x1b":
+            self.set_filter("item", "")
 
     def picker_key(self, key, n, first):
         last = max(0, len(self.options()) - 1)
@@ -871,7 +1081,7 @@ class Screen:
         if key == ":":
             self.prompt = (":", "")
         elif key == "?":
-            self.overlay = ("Help, any key closes", HELP.split("\n"))
+            self.overlay = ("Help, any key closes", (ALL_HELP if self.listing else HELP).split("\n"))
         elif self.picker:
             self.picker_key(key, n, first)
         elif key == "f":
@@ -884,6 +1094,8 @@ class Screen:
             self.back()
         elif key == "r":
             self.collector.wake.set()
+        elif self.ready and self.listing:
+            self.list_key(key, n, first)
         elif self.ready:
             self.stats_key(key, n, first)
         return True
@@ -969,8 +1181,13 @@ class Screen:
         drawn = None
         while True:
             report, changed = self.collector.take()
-            if report:
+            if report and report["metric"] == ALL:
+                self.all.load(report)
+            elif report:
                 self.m.load(report, changed)
+                if self.goto:
+                    self.m.show(self.goto)
+                    self.goto = None
                 if self.m.over_only and not self.m.items():
                     self.m.over_only = False
                     self.m.fix_selection()
@@ -991,12 +1208,14 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__ + "\nKeys:\n" + HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    add_source_args(ap)
+    add_source_args(ap, (ALL,))
     ap.add_argument("--refresh", type=float, default=60,
                     help="seconds between collections, 0 for never (default 60)")
     args = ap.parse_args()
     if not (args.config or args.demo):
         ap.error("give --config or --demo")
+    if args.metric == ALL and args.threshold is not None:
+        ap.error("--metric all uses the limit of each parameter; leave out --threshold")
     if args.refresh < 0:
         ap.error("--refresh cannot be negative")
     try:
