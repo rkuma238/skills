@@ -13,6 +13,9 @@ ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes
 Restart=on-failure
+# Stay out of the way of the host's real work.
+Nice=19
+IOSchedulingClass=idle
 
 [Install]
 WantedBy=multi-user.target

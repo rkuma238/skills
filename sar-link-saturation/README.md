@@ -3,7 +3,6 @@
 Collects `sar` history from your hosts over HTTP and shows what ran out, on which host,
 and when. Pick a parameter, then drill into hosts, items and time.
 
-![Start menu, simulated data](docs/start-menu.png)
 ![Disk I/O, simulated data](docs/sar-top.png)
 
 | File | Runs on | Purpose |
@@ -62,8 +61,19 @@ Copy `hosts.example.json` to `hosts.json`, then:
         --date 2026-12-28..2026-12-30 --slot 09:00-18:00 --threshold 70 --over
     ./sar_saturation.py --config hosts.json --metric cpu --since 7d --csv events.csv
 
-No agent? Save `sadf -j /var/log/sysstat/sa31 -- -A` to a file and pass
-`--sadf db01=file.json`, or set `"raw_url": true` for a URL that returns that output.
+All data comes over the API; the tool never logs in to a host or reads local sar files.
+If you already have a URL that returns `sadf -j FILE -- -A` output, put it in
+`hosts.json` with `"raw_url": true` and skip the agent for that host.
+
+To run it inside Vim: `:terminal ++curwin ./sar_top.py --config hosts.json`
+
+### Footprint
+
+- On a host: one Python process that sleeps until asked, then runs one `sadf` at a time
+  at the lowest priority. It stores nothing.
+- On your machine: nothing is written to disk by `sar_top.py`. It asks each host for the
+  full range once, then only for new samples, and only when one is due. It keeps the
+  data of the open parameter only.
 
 `sar_saturation.py` exits 1 if any host could not be collected.
 

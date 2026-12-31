@@ -106,13 +106,13 @@ class Model:
         self.host = self.item = None
         self.pane, self.sort, self.page = 0, 0, 0
         self.host_filter, self.item_filter, self.over_only = "", "", False
-        self.cursor = self.view_start = self.span = 0.0
+        self.cursor = self.view_start = self.span = self.newest = 0.0
         self.columns = 60
 
     def load(self, report, reset=False):
         """Show a report. reset forgets the old view, for a new time filter."""
         old = None if reset else self.report
-        at_end = old is None or self.cursor >= old["end"] - 1.5 * self.slot
+        at_end = old is None or self.cursor >= self.newest - 1.5 * self.slot
         full = old is None or self.span >= (old["end"] - old["start"]) * 0.999
         if self.report is None or self.report["metric"] != report["metric"]:
             self.page = 0
@@ -132,10 +132,12 @@ class Model:
         self.hosts = sorted({h for h, _ in self.links}
                             | {p["host"] for p in report["failed"] + report["warnings"]})
         self.names = {i.lower() for _, i in self.links}, {h.lower() for h in self.hosts}
+        # Just inside the newest sample: the range usually ends a little after it.
+        self.newest = max((v["times"][-1] for v in self.links.values()), default=report["end"]) - 0.01
         total = report["end"] - report["start"]
         self.span = total if full else min(self.span, total)
         if at_end:
-            self.cursor = report["end"]
+            self.cursor = self.newest
         shown = [k for k in self.links if self.shown(k)]
         if self.link is None and (self.host is None or reset) and shown:  # open on the worst one
             self.host, self.item = max(shown, key=lambda k: (
@@ -290,7 +292,7 @@ class Collector(threading.Thread):
 
     def __init__(self, args, refresh):
         super().__init__(daemon=True)
-        self.args, self.refresh = args, refresh
+        self.args, self.refresh, self.cache = args, refresh, {}
         self.wake, self.lock = threading.Event(), threading.Lock()
         self.result, self.error, self.busy = None, None, args.metric is not None
         self.changed = False  # the time filter changed since the last report shown
@@ -305,7 +307,7 @@ class Collector(threading.Thread):
                 self.wake.clear()
                 continue
             try:
-                report, error = collect(args), None
+                report, error = collect(args, self.cache), None
             except Exception as exc:  # shown in the footer; the UI must survive
                 report, error = None, str(exc) or repr(exc)
             with self.lock:
@@ -867,7 +869,7 @@ class Screen:
         elif key == "0":
             m.go(m.report["start"])
         elif key == "$":
-            m.go(m.report["end"])
+            m.go(m.newest)
         elif key in ("n", "N", "]", "["):
             for _ in range(n):
                 if not m.jump_event(1 if key in "n]" else -1, key in "[]"):
@@ -936,8 +938,8 @@ def main():
     ap.add_argument("--refresh", type=float, default=60,
                     help="seconds between collections, 0 for never (default 60)")
     args = ap.parse_args()
-    if not (args.config or args.sadf or args.demo):
-        ap.error("give --config, --sadf or --demo")
+    if not (args.config or args.demo):
+        ap.error("give --config or --demo")
     if args.iface and not args.metric:
         args.metric = "network"
     # Items and "only over" are filters of the view here, so they can be changed in it.

@@ -1,11 +1,12 @@
 import argparse
 import re
 import unittest
+from unittest import mock
 from datetime import datetime
 
 from sar_agent import METRICS, parse_sadf
 from sar_saturation import (
-    build_links, demo_links, describe_dates, find_events, fmt, in_windows, parse_dates, parse_slot, slot_windows)
+    build_links, demo_links, describe_dates, fetch_new, find_events, fmt, in_windows, parse_dates, parse_slot, slot_windows)
 from sar_top import Model, braille, matches, peak_in
 
 NONE = re.compile("^$")
@@ -82,6 +83,25 @@ class Tests(unittest.TestCase):
         self.assertEqual((e["mainly"], e["extra"]), ("SYSTEM", 3))
         self.assertEqual(find_events(link, "cpu", None), [])
 
+    def test_refresh_fetches_only_new_samples(self):
+        have = {"samples": [["all", t, 60, t] for t in range(60, 601, 60)]}
+        calls, cache, host = [], {}, {"name": "h"}
+
+        def fake(host, metric, start, end, timeout):
+            calls.append((start, end))
+            return {"samples": [s for s in have["samples"] if start < s[1] <= end]}
+
+        with mock.patch("sar_saturation.fetch", fake):
+            fetch_new(host, "tasks", 0, 610, 1, cache)
+            fetch_new(host, "tasks", 5, 650, 1, cache)  # nothing due before 660
+            have["samples"].append(["all", 660, 60, 660])
+            got = fetch_new(host, "tasks", 60, 670, 1, cache)
+            self.assertEqual(calls, [(0, 610), (600, 670)])
+            self.assertEqual([s[1] for s in got["samples"]], list(range(120, 661, 60)))
+            fetch_new(host, "tasks", 30, 670, 1, cache)  # reaches further back
+            fetch_new(host, "cpu", 60, 670, 1, cache)
+        self.assertEqual(calls[2:], [(30, 670), (60, 670)])
+
     def test_fmt(self):
         self.assertEqual([fmt(None, "%"), fmt(97.04, "%"), fmt(1536, "kB/s"), fmt(9400, "Mbit/s"),
                           fmt(1200, "/s"), fmt(3, "")],
@@ -147,6 +167,12 @@ class ModelTests(unittest.TestCase):
 
     def test_opens_on_worst_link_at_the_end(self):
         self.assertEqual((self.m.host, self.m.item, self.m.column), ("a", "eth0", 99))
+
+    def test_opens_on_the_newest_sample(self):
+        self.m.load({**self.report, "end": 7000}, reset=True)
+        self.assertEqual(self.m.at_cursor(self.m.link)[0], 10)
+        self.m.load({**self.report, "end": 8000})
+        self.assertIsNotNone(self.m.at_cursor(self.m.link))
 
     def test_event_jumps_show_the_saturated_value(self):
         for expected in (2940, 540):

@@ -2,7 +2,6 @@
 """Collect sar data from many hosts and graph what ran out, where and when.
 
   sar_saturation.py --config hosts.json --metric disk --since 24h
-  sar_saturation.py --sadf web01=web01.json --since 7d     (no agent needed)
   sar_saturation.py --demo
 """
 import argparse
@@ -55,6 +54,29 @@ def fetch(host, metric, start, end, timeout):
         raise ValueError(f"HTTP {exc.code}: {detail}") from exc
 
 
+def fetch_new(host, metric, start, end, timeout, cache):
+    """fetch(), but only for samples that the cache does not hold yet."""
+    old = cache.get(host["name"])
+    if not old or old["metric"] != metric or old["start"] > start or not old["samples"]:
+        new = fetch(host, metric, start, end, timeout)
+        if "sysstat" in new:
+            new = {"samples": parse_sadf(new, metric)}
+        cache[host["name"]] = {"warnings": [], "links": {}, **new, "metric": metric, "start": start}
+        return cache[host["name"]]
+    _, last, interval, *_ = max(old["samples"], key=lambda s: s[1])
+    if end < last + interval:  # the host cannot have a newer sample in this range
+        return old
+    new = fetch(host, metric, last, end, timeout)
+    if "sysstat" in new:
+        new = {"samples": parse_sadf(new, metric)}
+    cache[host["name"]] = {
+        "metric": metric, "start": start, "links": new.get("links", {}),
+        "warnings": list(dict.fromkeys(old["warnings"] + new.get("warnings", []))),
+        "samples": [s for s in old["samples"] if s[1] > start]
+        + [s for s in new["samples"] if s[1] > last]}
+    return cache[host["name"]]
+
+
 def network_values(rows, override, info):
     """Turn raw network rows into METRICS["network"] fields; None if speed is unknown."""
     speed = override or info.get("speed_mbps")
@@ -80,8 +102,6 @@ def build_links(host, payload, metric, start, end, exclude):
     A link is one item of one host (an interface, a disk, a core...) with its points:
     [ts, interval, value of each field in METRICS[metric]["fields"]].
     """
-    if "sysstat" in payload:
-        payload = {"samples": parse_sadf(payload, metric)}
     by_item = {}
     for s in payload["samples"]:
         if not exclude.search(s[0]) and start < s[1] and s[1] - s[2] < end:
@@ -365,8 +385,6 @@ def load_config(path):
 def add_source_args(ap):
     """Options that say where samples come from; shared with sar_top.py."""
     ap.add_argument("--config", help="JSON file listing hosts (see hosts.example.json)")
-    ap.add_argument("--sadf", action="append", default=[], metavar="HOST=FILE",
-                    help="read saved `sadf -j FILE -- -A` output; repeatable")
     ap.add_argument("--metric", choices=METRICS, metavar="NAME",
                     help="what to look at: " + ", ".join(METRICS))
     ap.add_argument("--demo", action="store_true", help="use simulated data")
@@ -390,8 +408,12 @@ def add_source_args(ap):
     ap.add_argument("--timeout", type=float, default=90, help="seconds per host")
 
 
-def collect(args):
-    """Gather every source and return the report. Raises ValueError on bad options."""
+def collect(args, cache=None):
+    """Gather every source and return the report. Raises ValueError on bad options.
+
+    Pass the same cache dict again to fetch only what is new since the last call.
+    """
+    cache = {} if cache is None else cache
     metric = args.metric or "network"
     spec = METRICS[metric]
     threshold = spec["limit"] if args.threshold is None else args.threshold
@@ -422,20 +444,12 @@ def collect(args):
     if args.config:
         try:
             for h in load_config(args.config):
-                jobs.append((h, lambda h=h: fetch(h, metric, start, end, args.timeout)))
+                jobs.append((h, lambda h=h: fetch_new(
+                    h, metric, start, end, args.timeout, cache)))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"bad config {args.config}: {exc!r}") from exc
-    for item in args.sadf:
-        name, sep, path = item.partition("=")
-        if not sep:
-            raise ValueError("--sadf takes HOST=FILE")
-
-        def load(path=path):
-            with open(path, encoding="utf-8") as fh:
-                return json.load(fh)
-        jobs.append(({"name": name}, load))
     if not jobs and not args.demo:
-        raise ValueError("give --config, --sadf or --demo")
+        raise ValueError("give --config or --demo")
 
     links = demo_links(metric, start, end) if args.demo else []
     known = {link["host"] for link in links} | {h["name"] for h, _ in jobs}

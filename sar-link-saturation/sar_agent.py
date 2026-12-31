@@ -18,11 +18,13 @@ import re
 import socket
 import ssl
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+ONE_AT_A_TIME = threading.Lock()  # never more than one sadf, however many ask
 SA_DIRS = ("/var/log/sysstat", "/var/log/sa")  # Debian/Ubuntu, RHEL/SUSE
 SA_FILE = re.compile(r"^sa(\d{2}|\d{8})$")
 SA_COMPRESSED = re.compile(r"^sa(\d{2}|\d{8})\.(xz|gz|bz2|zst)$")
@@ -300,7 +302,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.reply(400, {"error": "from/to must be epoch seconds, from < to"})
         try:
-            samples, warnings = read_history(self.sa_dir, metric, start, end)
+            with ONE_AT_A_TIME:
+                samples, warnings = read_history(self.sa_dir, metric, start, end)
         except OSError as exc:
             return self.reply(500, {"error": f"cannot read sar data: {exc}"})
         self.reply(200, {
